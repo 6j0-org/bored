@@ -2,9 +2,12 @@
 name: Test
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  # Disabled: images now build on Woodpecker CI (.woodpecker/build.yaml).
+  # Only manual runs (workflow_dispatch) are left; uncomment these triggers
+  # to turn it back on.
+  # push:
+  #   branches: [main]
+  # pull_request:
   workflow_dispatch:
 
 permissions:

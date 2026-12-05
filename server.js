@@ -665,6 +665,15 @@ route('POST', '/api/public/read', async ({ body, res }) => {
   send(res, 200, { posts: rows.map(r => JSON.parse(r.body)), seq, more });
 }, { auth: false });
 
+// Read recently ended public posts, for Discover's "Past events" filter: {} → { posts: [record] }, the PAST_PAGE most
+// recently ended in the last PAST_DAYS days, newest first. Cancelled ones aren't included. No sign-in, like /read.
+const PAST_PAGE = 200, PAST_DAYS = 30;
+route('POST', '/api/public/past', async ({ res }) => {
+  const rows = q(`SELECT body FROM public_posts WHERE live = 0 AND updated_at > datetime('now', '-${PAST_DAYS} days')
+    AND json_extract(json_extract(body, '$.body'), '$.status') = 'past' ORDER BY seq DESC LIMIT ?`).all(PAST_PAGE);
+  send(res, 200, { posts: rows.map(r => JSON.parse(r.body)) });
+}, { auth: false });
+
 // ---------- reports on public posts ----------
 // Signed-in people report public posts (spam, offensive, …). The server only counts: each browser decides what to
 // hide from its own person's settings (public/moderation.js). One report per reason per account and post. Rows are

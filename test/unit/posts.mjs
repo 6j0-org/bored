@@ -358,9 +358,9 @@ for (const before of ['accepted', 'waitlisted', 'pending']) {
   b.send('host', { type: 'answer', status: 'accepted' });
   b.send('host', { type: 'happened' });
   assert.equal(run('2026-11-25T20:00').hosting[0].status, 'full');
-  // A one-time post that's over doesn't roll.
+  // A one-time post that's over doesn't roll: it's past instead (see below).
   const once = post('once', 1, { when_text: '2026-11-25T18:30' });
-  assert.deepEqual(run('2026-12-01T00:00', [once]).todo, []);
+  assert.deepEqual(run('2026-12-01T00:00', [once]).todo, [{ type: 'status', pid: 'once', status: 'past' }]);
   // Removed (cancelled) or already past: no next date.
   assert.deepEqual(run('2026-11-26T00:00', [{ ...p, status: 'cancelled' }]).todo, []);
   assert.deepEqual(run('2026-11-26T00:00', [{ ...p, status: 'past' }]).todo, []);
@@ -376,5 +376,35 @@ for (const before of ['accepted', 'waitlisted', 'pending']) {
   assert.deepEqual(r.todo, [{ type: 'happened', ch: 'chA', pid: 'sat' }, { type: 'status', pid: 'sat', status: 'past' }]);
   assert.equal(r.hosting.find(h => h.post.pid === 'sat').status, 'past');
   assert.equal(r.hosting.find(h => h.post.pid === 'sat2').requests.length, 0, 'the next date starts with nobody in it');
+}
+// A one-time post whose date is over: the host's browser marks whoever's still in as there and makes it past (at its
+// end, or with no end, at midnight after its day), and it's out of everyone else's deck and discard pile even before then.
+{
+  const p = post('picnic', 1, { when_text: '2026-11-25T12:00', end_text: '2026-11-25T15:00' });
+  const c = channel('picnic');
+  c.send('host', { type: 'answer', status: 'accepted' });
+  const host = (now, x = p) => derive({ me: { sign: HOST }, posts: [{ post: x, signer: HOST }],
+    channels: [{ id: 'chA', role: 'host', opened: 1, messages: c.msgs }], now });
+  assert.deepEqual(host('2026-11-25T14:59').todo, [], 'not over yet');
+  const r = host('2026-11-25T15:00');
+  assert.deepEqual(r.todo, [{ type: 'happened', ch: 'chA', pid: 'picnic' }, { type: 'status', pid: 'picnic', status: 'past' }], 'over at its end');
+  assert.equal(r.hosting[0].status, 'past');
+  const noEnd = { ...p, end_text: '' };
+  assert.deepEqual(host('2026-11-25T23:59', noEnd).todo, [], 'with no end, not over before midnight');
+  assert.equal(host('2026-11-26T00:00', noEnd).todo.at(-1).status, 'past', 'over at midnight');
+  assert.deepEqual(host('2026-11-26T00:00', { ...p, status: 'cancelled' }).todo, [], 'removed: left alone');
+
+  const other = (now, passed = []) => derive({ me: { sign: OTHER }, posts: [{ post: p, signer: HOST }], passed, now });
+  assert.equal(other('2026-11-25T14:00').deck.length, 1);
+  assert.equal(other('2026-11-25T15:00').deck.length, 0, 'out of the deck once over');
+  assert.equal(other('2026-11-25T14:00', ['picnic']).swiped.length, 1);
+  assert.equal(other('2026-11-25T15:00', ['picnic']).swiped.length, 0, 'and the discard pile');
+  // Past events: over by this clock (or made past by the host), latest date first; not removed posts, not my own.
+  assert.deepEqual(other('2026-11-25T14:00').past, [], 'not over yet');
+  const later = post('later', 1, { when_text: '2026-11-26T12:00', status: 'past' });
+  const r2 = derive({ me: { sign: OTHER }, now: '2026-11-25T15:00', posts: [p, later, post('gone', 1, { when_text: '2026-11-20T12:00', status: 'cancelled' })]
+    .map(x => ({ post: x, signer: HOST })) });
+  assert.deepEqual(r2.past.map(x => x.pid), ['later', 'picnic']);
+  assert.deepEqual(host('2026-11-25T15:00').past, [], "the host's own are in Post");
 }
 console.log('posts.js: all scripted sequences pass');

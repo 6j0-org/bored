@@ -5,10 +5,10 @@ import {
 } from './secure.js';
 import { locationHtml, mountLocationField, pickLocation, PIN_SVG, parseLatLon } from './location.js';
 import { mountFeedback } from './feedback.js';
-import { parseWhen, parseEnd, shiftEnd, repeatOptions, whenLabel as fmtWhen, localToday, occursBetween, sunsetAt, nextOccurrence, wallNow } from './when.js';
+import { parseWhen, parseEnd, shiftEnd, repeatOptions, whenLabel as fmtWhen, localToday, occursBetween, sunsetAt, nextOccurrence, wallNow, occurrenceOver } from './when.js';
 import {
   initMail, resetMail, loadMail, mailView, requestJoin, sendOn, pass, unpass, deletePassed, savePost, setPostStatus, reshare,
-  invitesForMe, answerInvite, sendInvite, declinedInvites, keysFor, myInboxTokens, setGuests, setHostGuests, hostGuestsOf,
+  invitesForMe, answerInvite, sendInvite, declinedInvites, keysFor, myInboxTokens, setGuests, setHostGuests, hostGuestsOf, loadPast,
 } from './mail.js';
 import { LIVE, MAX_GUEST_NAME } from './posts.js';
 import { postFields, FIELD_LABELS, MAX_GUESTS_LIMIT } from './postfields.js';
@@ -209,6 +209,8 @@ const state = { config: { authMode: '6j0' }, me: null, tab: 'discover', chat: nu
   discoverDate: (() => { try { const d = localStorage.getItem('discoverDate'); return d in DATE_FILTERS ? d : ''; } catch { return ''; } })(),
   discoverNear: (() => { const n = loadJson('discoverNear', null); return n && Number.isFinite(n.lat) && Number.isFinite(n.lon) ? n : null; })(),
   discoverOnline: loadJson('discoverOnline', false) === true,
+  // Discover's "Past events" filter: ended posts in a list, in place of the deck. Off each time the app opens.
+  discoverPast: false,
   search: {}, // each tab's search, by tab id: kept while the app is open, not saved (an old search would hide new things)
   discoverRadius: (() => { const r = Number(loadJson('discoverRadius', 0)); return RADII.includes(r) ? r : 0; })(),
   postSort: (() => { const s = loadJson('postSort', 'newest'); return s in POST_SORTS ? s : 'newest'; })(),
@@ -458,6 +460,7 @@ function focusPostIn(mail, pid, hidden) {
   const why = !p ? "That post has ended or was removed, or the link isn't right."
     : (mail.hosting || []).some(h => h.post.pid === pid) ? "That's your own post. It's in Post."
     : !LIVE.includes(p.status) ? `“${p.title}” ${p.status === 'cancelled' ? 'was called off' : 'has already happened'}.`
+    : occurrenceOver(p.when_text, p.end_text, wallNow()) ? `“${p.title}” has already happened.`
     : hidden.has(pid) ? `“${p.title}” is hidden by your moderation settings.`
     : (mail.swiped || []).some(x => x.pid === pid && x.swipe === 'in') ? `You've already asked to join “${p.title}”. It's in your discard pile.`
     : (mail.swiped || []).some(x => x.pid === pid) ? `You passed on “${p.title}”. It's in your discard pile, to change your mind.`
@@ -1597,15 +1600,15 @@ document.addEventListener('click', (e) => {
 // A Discover card: each detail has a label, and no emoji. who: HTML for the people line at the bottom, in place of
 // the host's (Plans says who's going). mine: it's my own post. Someone else's post has the words my filters catch
 // starred out. menu: the view's own items for the card's "⋯" menu (cardMenu), which also has Duplicate (signed in),
-// and on someone else's card in Discover, Share (public) and Report or block.
-function eventCard(t, { who = null, mine = false, menu = [] } = {}) {
+// and on someone else's card in Discover, Share (public, unless it's ended) and Report or block.
+function eventCard(t, { who = null, mine = false, menu = [], ended = false } = {}) {
   const fact = (label, value) => `<dt>${label}</dt><dd>${value}</dd>`;
   // My own post is shown as I wrote it, with a note naming the words others see starred out (starredNote).
   const starred = mine ? starredNote(t) : '';
   if (!mine) t = { ...t, title: clean(t.title), details: clean(t.details), location_name: clean(t.location_name), tags: t.tags.map(clean) };
   const pid = t.post?.pid ? esc(t.post.pid) : '', signedIn = Boolean(state.me && hasKeys());
   const items = [
-    ...(!mine && who === null && t.visibility === 'public' && pid ? [['Share', `data-share-post="${pid}"`]] : []),
+    ...(!mine && !ended && who === null && t.visibility === 'public' && pid ? [['Share', `data-share-post="${pid}"`]] : []),
     ...menu.filter(m => !m[2]),
     ...(pid && signedIn ? [['Duplicate', `data-duplicate="${pid}"`]] : []),
     ...menu.filter(m => m[2]),
@@ -1697,14 +1700,15 @@ async function viewDiscover(v) {
     const selTags = state.discoverTags, selCosts = state.discoverCosts, selDate = state.discoverDate;
     const near = state.discoverNear, radius = near ? state.discoverRadius : 0;
     const online = state.discoverOnline;
-    const on = selTags.size + selCosts.size + (selDate ? 1 : 0) + (radius ? 1 : 0) + (online ? 1 : 0);
+    const past = state.discoverPast;
+    const on = selTags.size + selCosts.size + (selDate ? 1 : 0) + (past ? 1 : 0) + (radius ? 1 : 0) + (online ? 1 : 0);
     const dateCount = Object.fromEntries((options.dates || []).map(d => [d.key, d.count]));
     const distCount = Object.fromEntries(RADII.map((r, i) => [r, options.distances?.[i]?.count ?? 0]));
     // Keep selected tags visible even when no open posts carry them right now.
     const tags = [...options.tags, ...[...selTags].filter(t => !options.tags.some(a => a.tag === t)).map(tag => ({ tag, count: 0 }))];
     const chip = (kind, value, label, count, on, title = '') => `
       <button type="button" class="chip filter ${on ? 'on' : ''}" data-${kind}="${esc(value)}" aria-pressed="${on}" ${title ? `title="${esc(title)}"` : ''}>
-        ${label} <span class="n">${count}</span></button>`;
+        ${label}${count == null ? '' : ` <span class="n">${count}</span>`}</button>`;
     filtersEl.innerHTML = `
       <div class="filter-box">
         <div class="filter-head">
@@ -1713,7 +1717,8 @@ async function viewDiscover(v) {
         </div>
         <div class="filter-body" id="filterBody" ${state.filtersOpen ? '' : 'hidden'}>
           <div class="filter-row" role="group" aria-label="Filter by date"><span class="label">When</span>
-            ${Object.entries(DATE_FILTERS).map(([key, label]) => chip('date', key, label, dateCount[key] ?? 0, selDate === key)).join('')}</div>
+            ${Object.entries(DATE_FILTERS).map(([key, label]) => chip('date', key, label, dateCount[key] ?? 0, selDate === key)).join('')}
+            ${chip('past', '1', 'Past events', pastCount, past, 'Show events that are over instead, to look at or duplicate')}</div>
           <div class="filter-row" role="group" aria-label="Filter by distance"><span class="label">Near</span>
             <button type="button" class="chip filter" data-near-pick title="${near ? 'Change your location' : 'Pick your location on a map'}">${near ? esc(near.label) : 'Pick on map'}</button>
             <button type="button" class="chip filter" data-near-gps>Use my location</button>
@@ -1735,9 +1740,13 @@ async function viewDiscover(v) {
     const mail = await loadMail().catch(err => { console.warn(err); return mailView(); });
     // Posts my moderation settings hide (blocked hosts, reports, and word lists that hide posts) are left out of the
     // deck and the discard pile, before the filters, so their counts don't include them either.
-    hidden = await moderatePosts([...(mail?.deck || []), ...(mail?.swiped || [])]);
+    hidden = await moderatePosts([...(mail?.deck || []), ...(mail?.swiped || []), ...(mail?.past || [])]);
     if (!document.body.contains(host)) return;
-    const posts = (mail?.deck || []).filter(p => !hidden.has(p.pid));
+    const posts = ((state.discoverPast ? mail?.past : mail?.deck) || []).filter(p => !hidden.has(p.pid));
+    // The Past events chip counts once they've been read (loadPast), not before: until then it would only count
+    // the few this browser happens to have.
+    pastCount = state.discoverPast || pastLoaded ? (mail?.past || []).filter(p => !hidden.has(p.pid)).length : null;
+    pastLoaded ||= state.discoverPast;
     modNote.hidden = !hidden.size;
     modNote.innerHTML = `${hidden.size === 1 ? '1 post is' : `${hidden.size} posts are`} hidden by your moderation settings.
       <button type="button" class="link" data-mod-settings>Change them</button>`;
@@ -1745,10 +1754,11 @@ async function viewDiscover(v) {
     if (focusAsked) { focusPid = focusPostIn(mail, focusAsked, hidden); focusAsked = null; }
     apply({ soft });
     if (!pile?.busy()) drawPile();
+    if (state.discoverPast) pileEl.hidden = true; // the list of past events is all there is
   }
   // The deck and the filters' counts from the posts load() last got: the search, then the filters. Typing a search
   // calls this alone, without fetching again. The filters' counts are within the search.
-  let allPosts = [];
+  let allPosts = [], pastCount = null, pastLoaded = false;
   const swiped = new Set(); // swiped since allPosts was loaded, so a new search doesn't bring them back
   function apply({ soft = false } = {}) {
     const near = state.discoverNear, words = searchWords(searchQuery());
@@ -1759,11 +1769,24 @@ async function viewDiscover(v) {
     events = events.map(mailCard);
     const before = JSON.stringify(options);
     options = postCounts(found);
-    if (!soft || JSON.stringify(options) !== before) drawFilters();
+    if (!soft || JSON.stringify(options) !== before || state.discoverPast) drawFilters();
+    if (state.discoverPast) { deck = null; return drawPast(); }
     if (soft && deck) deck.update(events);
     else deck = mountDeck(host, swipeTracked(deckOptions(events, drawPile, { query: searchQuery(), tags: [...state.discoverTags], costs: [...state.discoverCosts], date: state.discoverDate,
       near: [near && state.discoverRadius && `Within ${fmtDistance(state.discoverRadius)} of ${near.label.toLowerCase()}`,
         state.discoverOnline && 'online'].filter(Boolean).join(' or ').replace(/^online$/, 'Online') })));
+  }
+  // Past events: the ended posts that match, latest first, as cards in a list to look at (and duplicate), not a deck to
+  // swipe: they can't be joined.
+  function drawPast() {
+    mountDeck.keyHandler = null; // no deck: the arrow keys don't swipe
+    const filtered = searchQuery() || state.discoverTags.size || state.discoverCosts.size || state.discoverRadius || state.discoverOnline;
+    host.innerHTML = events.length
+      ? `<div class="list past-list">${events.map(t => `
+          <div class="card flat post-card" data-id="${esc(t.id)}"><span class="label done">Ended</span>${eventCard(t, { ended: true })}</div>`).join('')}</div>`
+      : `<div class="empty"><h3>No past events${filtered ? ' match' : ''}</h3>
+          <p>${filtered ? 'Try other words or filters.' : 'Events that ended in the last month show up here.'}</p>
+          <button class="btn ghost" id="clearFilters">Back to open posts</button></div>`;
   }
   const swipeTracked = (opts) => ({ ...opts, onSwipe: async (t, ...rest) => { const r = await opts.onSwipe(t, ...rest); if (r !== KEEP_CARD) swiped.add(t.pid); return r; } });
   // The discard pile: cards I've swiped (passed, or asked to join and still waiting), newest first, each labelled with
@@ -1808,7 +1831,7 @@ async function viewDiscover(v) {
   }
 
   // Clearing the filters keeps your location; it only turns the distance off.
-  const clearAll = () => { state.discoverTags.clear(); state.discoverCosts.clear(); state.discoverDate = ''; state.discoverRadius = 0; state.discoverOnline = false; };
+  const clearAll = () => { state.discoverTags.clear(); state.discoverCosts.clear(); state.discoverDate = ''; state.discoverPast = false; state.discoverRadius = 0; state.discoverOnline = false; };
   const setNear = (lat, lon, label) => {
     state.discoverNear = { lat, lon, label };
     if (!state.discoverRadius) state.discoverRadius = DEFAULT_RADIUS;
@@ -1850,7 +1873,16 @@ async function viewDiscover(v) {
     if (b.hasAttribute('data-clear')) clearAll();
     else if (b.dataset.tag) toggle(state.discoverTags, b.dataset.tag);
     else if (b.dataset.cost) toggle(state.discoverCosts, b.dataset.cost);
-    else if (b.dataset.date) state.discoverDate = state.discoverDate === b.dataset.date ? '' : b.dataset.date;
+    else if (b.dataset.date) { state.discoverDate = state.discoverDate === b.dataset.date ? '' : b.dataset.date; state.discoverPast = false; }
+    else if (b.dataset.past) {
+      // Past events instead of the deck: the ended public posts are read from the server the first time.
+      state.discoverPast = !state.discoverPast;
+      if (state.discoverPast) {
+        state.discoverDate = '';
+        b.disabled = true;
+        try { await loadPast(); } catch (err) { state.discoverPast = false; b.disabled = false; return toast(err.message); }
+      }
+    }
     else if (b.dataset.online) state.discoverOnline = !state.discoverOnline;
     else if (b.dataset.radius) state.discoverRadius = state.discoverRadius === Number(b.dataset.radius) ? 0 : Number(b.dataset.radius);
     refresh();

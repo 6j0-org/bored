@@ -209,13 +209,16 @@ export function nextMessage(channelMessages, role, fields) {
 //             requests first come, first served (when the join arrived)
 //   passed:   pids I swiped no on
 //   deleted:  pids I passed on and then deleted from the discard pile (still passed, so they stay out of the deck)
-//   now:      the host's wall-clock time ("YYYY-MM-DDTHH:MM", wallNow in public/when.js), for rolling series on;
-//             without it, none are
+//   now:      this device's wall-clock time ("YYYY-MM-DDTHH:MM", wallNow in public/when.js), to tell which posts'
+//             dates are over (see occurrenceOver): the host's browser rolls series on and ends one-time posts, and
+//             nobody's deck or discard pile shows them. Without it, nothing counts as over
 //
-// Returns { posts, deck, requests, hosting, todo, badges, together }:
+// Returns { posts, deck, past, requests, hosting, todo, badges, together }:
 //   posts:    Map pid → newest version, with .signer and .hidden (unshared from me)
 //   deck:     posts to swipe on: live, not mine, not hidden, not passed, and not already asked about (a request I
 //             took back doesn't count, so the post comes back)
+//   past:     other people's posts that are over (past, or live with their date over), not hidden, latest date
+//             first: Discover's "Past events", to look at (and duplicate), not to join
 //   swiped:   the discard pile: live posts (not mine, not hidden) I passed on or am waiting to hear back about, most
 //             recently swiped first: { ...post, swipe: 'in' | 'pass', ch (my request's channel, for 'in'), request
 //             status }. Matched, declined, and other answered requests aren't in it: they can't be re-swiped.
@@ -224,7 +227,8 @@ export function nextMessage(channelMessages, role, fields) {
 //             from is the GUID of a contact who said who they are when they asked (the loader checks it), else null
 //   todo:     what the host's browser should send: { type: 'promote', ch }, { type: 'status', pid, status },
 //             { type: 'next', pid, when_text, end_text } (post a series' next date: see "Series" above), and
-//             { type: 'happened', ch } (someone still in a series date that's been followed by the next one)
+//             { type: 'happened', ch } (someone still in a series date that's been followed by the next one, or in
+//             a one-time post whose date is over)
 //   badges:   { confirm: requests waiting for my answer, plans: accepted matches on either side }
 //   together: { guid: times we've done something together } (attended, either side)
 //   stats:    { hosted: my posts that happened with someone, attended: posts I went to, helped: different hosts of
@@ -247,6 +251,8 @@ export function derive({ me, posts = [], channels = [], passed = [], passedAt = 
   }
   for (const [pid, p] of latest) p.hidden = (unshared.get(pid) || 0) >= p.v;
 
+  // A post whose date is over by this device's clock, whether or not its host's browser has marked it past yet.
+  const isOver = (p) => Boolean(now) && occurrenceOver(p.when_text, p.end_text, now);
   const replayed = channels.map(c => ({ c, st: replayChannel(c.messages || []) })).filter(x => x.st);
   const mine = (p) => sameKey(p.signer, me?.sign);
   const together = {};
@@ -276,8 +282,10 @@ export function derive({ me, posts = [], channels = [], passed = [], passedAt = 
     const accepted = n('accepted'), attended = n('attended'), added = Math.max(0, Number(hostGuests[post.pid]) || 0);
     const inPeople = people('accepted'), therePeople = people('attended');
     let status = post.status;
-    if (followed.has(post.pid) && post.status !== 'cancelled') {
-      // A series date the next one has been posted after: it's over, and whoever was still in was there.
+    const repeats = Boolean(parseWhen(post.when_text)?.rule), over = isOver(post);
+    if ((followed.has(post.pid) && post.status !== 'cancelled') || (!repeats && over && LIVE.includes(post.status))) {
+      // A series date the next one has been posted after, or a one-time post whose date is over (at its end, or
+      // with no end, at midnight after its day): it's past, and whoever was still in was there.
       status = 'past';
       for (const r of reqs) if (r.status === 'accepted') todo.push({ type: 'happened', ch: r.id, pid: post.pid });
       if (post.status !== 'past') todo.push({ type: 'status', pid: post.pid, status });
@@ -287,12 +295,12 @@ export function derive({ me, posts = [], channels = [], passed = [], passedAt = 
       const max = post.max_attendees ?? null;
       let room = max === null ? Infinity : max - inPeople - therePeople - added, promoted = 0;
       for (const r of reqs) if (r.status === 'waitlisted' && size(r) <= room) { todo.push({ type: 'promote', ch: r.id, pid: post.pid }); room -= size(r); promoted += size(r); }
-      const filled = inPeople + therePeople + added + promoted, repeats = Boolean(parseWhen(post.when_text)?.rule);
+      const filled = inPeople + therePeople + added + promoted;
       status = max === null || filled < max ? 'open' : inPeople + promoted === 0 && therePeople > 0 && !repeats ? 'past' : 'full';
       if (status !== post.status) todo.push({ type: 'status', pid: post.pid, status });
     }
     // A live repeating post whose date is over: post the next date.
-    if (now && !followed.has(post.pid) && LIVE.includes(post.status) && occurrenceOver(post.when_text, post.end_text, now)) {
+    if (repeats && over && !followed.has(post.pid) && LIVE.includes(post.status)) {
       const next = nextOccurrence(post.when_text, post.end_text, now);
       if (next) todo.push({ type: 'next', pid: post.pid, ...next });
     }
@@ -306,8 +314,10 @@ export function derive({ me, posts = [], channels = [], passed = [], passedAt = 
 
   const passedSet = new Set(passed), deletedSet = new Set(deleted);
   const deck = [...latest.values()].filter(p =>
-    LIVE.includes(p.status) && !mine(p) && !p.hidden && !passedSet.has(p.pid) && !asked.has(p.pid));
-  const swipeable = (p) => p && LIVE.includes(p.status) && !mine(p) && !p.hidden;
+    LIVE.includes(p.status) && !isOver(p) && !mine(p) && !p.hidden && !passedSet.has(p.pid) && !asked.has(p.pid));
+  const past = [...latest.values()].filter(p => !mine(p) && !p.hidden && (p.status === 'past' || (LIVE.includes(p.status) && isOver(p))))
+    .sort((a, b) => String(b.when_text ?? '').localeCompare(String(a.when_text ?? '')));
+  const swipeable = (p) => p && LIVE.includes(p.status) && !isOver(p) && !mine(p) && !p.hidden;
   const swiped = [
     ...requests.filter(r => ['pending', 'waitlisted'].includes(r.status) && swipeable(r.post))
       .map(r => ({ ...r.post, swipe: 'in', ch: r.id, request: r.status, at: r.joinedAt })),
@@ -327,5 +337,5 @@ export function derive({ me, posts = [], channels = [], passed = [], passedAt = 
     attended: went.length,
     helped: new Set(went.filter(r => (r.post?.tags || []).includes('help')).map(r => r.hello.host?.guid || r.post.signer?.x)).size,
   };
-  return { posts: latest, deck, swiped, requests, hosting, todo, badges, together, stats };
+  return { posts: latest, deck, past, swiped, requests, hosting, todo, badges, together, stats };
 }

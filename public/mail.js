@@ -51,8 +51,9 @@ export function resetMail() {
     invites: new Map(),      // invitations to connect mailed to me: token → { token, key, name }
   };
   view = null;
+  pastRead = null;
 }
-let view = null;
+let view = null, pastRead = null;
 resetMail();
 export const mailView = () => view;
 
@@ -151,6 +152,28 @@ export function loadMail({ act = true } = {}) {
   return loading;
 }
 
+// A public post's signed record, checked once (by its signature) and added to what derive() sees.
+async function addPublic(record) {
+  if (box.publicChecked.has(record.sig)) return;
+  const post = await openRecord('post', record);
+  box.publicChecked.set(record.sig, post?.kind === 'public' ? post : null);
+  if (post?.kind === 'public') box.publicPosts.push({ post, signer: record.signer });
+}
+
+// Recently ended public posts, for Discover's "Past events" filter: the first read only has live ones. Read once per
+// sign-in (later reads bring posts that end after that); the view's past list has them after, along with the
+// private posts shared with me that have ended.
+export function loadPast() {
+  pastRead ||= (async () => {
+    const res = await fetch('/api/public/past', { method: 'POST', credentials: 'omit', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "Couldn't load past events");
+    for (const record of data.posts || []) await addPublic(record);
+    view = replay();
+  })().catch((e) => { pastRead = null; throw e; });
+  return pastRead;
+}
+
 // Public posts that changed since the last read, plus the ones I've asked to join (which may have ended).
 async function readPublic() {
   const pids = hasKeys() ? Object.values(vault.data.requests || {}).map(r => r.pid).filter(p => !box.publicAsked.has(p)) : [];
@@ -162,13 +185,7 @@ async function readPublic() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || "Couldn't load public posts");
     pids.forEach(p => box.publicAsked.add(p));
-    for (const record of data.posts || []) {
-      if (!box.publicChecked.has(record.sig)) {
-        const post = await openRecord('post', record);
-        box.publicChecked.set(record.sig, post?.kind === 'public' ? post : null);
-        if (post?.kind === 'public') box.publicPosts.push({ post, signer: record.signer });
-      }
-    }
+    for (const record of data.posts || []) await addPublic(record);
     box.publicSeq = Math.max(box.publicSeq, Number(data.seq) || 0);
     if (!data.more) break;
   }

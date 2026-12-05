@@ -101,6 +101,18 @@ ev = await erin.mail.loadMail();
 assert.equal(ev.requests[0].post?.status, 'cancelled', 'asked for by ID'); assert.equal(ev.requests[0].closed, true);
 assert.ok(!own(ev).length);
 
+// Past events: a fresh read doesn't have an ended post, loadPast does (signature checked), and a removed one never shows.
+const ended = await dave.mail.savePost({ kind: 'public', fields: { ...fields, title: 'Old picnic', details: `Ended ${RUN}`, when_text: '2026-01-05T12:00' } });
+await dave.mail.setPostStatus(ended.post.pid, 'past');
+guest.mail.resetMail();
+gv = await guest.mail.loadMail();
+assert.ok(!gv.past.some(p => p.pid === ended.post.pid), 'not in a first read');
+await guest.mail.loadPast();
+gv = guest.mail.mailView();
+assert.equal(gv.past.find(p => p.pid === ended.post.pid)?.title, 'Old picnic', 'read for Past events');
+assert.ok(!gv.past.some(p => p.pid === post.pid || p.pid === second.post.pid), 'removed posts are not past events');
+assert.ok(!gv.deck.some(p => p.pid === ended.post.pid), 'and not in the deck');
+
 // The server stores the signed record, nothing else about who's involved.
 const raw = await (await realFetch(BASE + '/api/public/read', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ after: 0, pids: [post.pid] }) })).json();
 assert.deepEqual(Object.keys(raw.posts[0]).sort(), ['body', 'sig', 'signer']);

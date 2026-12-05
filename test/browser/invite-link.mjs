@@ -33,5 +33,19 @@ assert.ok(await B.ev(`!!document.querySelector('.closer')`), 'the About page');
 assert.equal(await B.ev(`document.getElementById('openBored').getAttribute('href')`), '/');
 assert.equal(await B.ev(`document.getElementById('feedbackLink').getAttribute('href')`), '/?open=feedback');
 
+// Someone new who signed up through a shared link: the About page's button says where it goes, and still opens the app.
+await B.ev(`sessionStorage.setItem('bored-welcome-link', JSON.stringify({ kind: 'connect', name: 'Sam' }))`);
+await open('/about');
+assert.equal(await B.ev(`document.getElementById('openBored').textContent`), 'Connect with Sam');
+assert.equal(await B.ev(`document.getElementById('openBored').getAttribute('href')`), '/');
+await B.ev(`sessionStorage.setItem('bored-welcome-link', JSON.stringify({ kind: 'post', title: 'Hike' }))`);
+await open('/about');
+assert.equal(await B.ev(`document.getElementById('openBored').textContent`), 'Join “Hike”');
+// Back in the app, it's done with: the About page says "Open Bored" again.
+await open('/');
+await B.until(`document.querySelector('nav.tabs')`);
+await open('/about');
+assert.equal(await B.ev(`document.getElementById('openBored').textContent`), 'Open Bored');
+
 B.close();
 finish('invite-link');

@@ -108,3 +108,14 @@ if (deck) {
 
 // "tap", "click", or "tap or click", to match this device (public/pointer.js).
 document.querySelectorAll('[data-tap]').forEach(el => { el.textContent = tap; });
+
+// Someone who just made an account through a shared link comes here first (welcomeAbout in public/app.js): the
+// button at the bottom says where that link goes, and still opens the app, which takes them to it.
+try {
+  const link = JSON.parse(sessionStorage.getItem('bored-welcome-link'));
+  const button = document.getElementById('openBored');
+  if (link && button) {
+    button.textContent = link.kind === 'connect' ? (link.name ? `Connect with ${link.name}` : 'Connect')
+      : link.title ? `Join “${link.title}”` : 'Join the event';
+  }
+} catch {}

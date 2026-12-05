@@ -977,6 +977,22 @@ function openPending() {
   openScreen(open);
   return true;
 }
+// Someone who just made an account through a shared link (an invitation, or a public post's link) sees the About
+// page first. Its button at the bottom says where the link goes ("Connect with Sam", "Join “Hike”"; public/about.js
+// reads WELCOME_LINK) and brings them back here, where the link is still waiting (PENDING_INVITE, PENDING_OPEN).
+// True if it's on the way there.
+const WELCOME_LINK = 'bored-welcome-link';
+function welcomeAbout() {
+  const invite = pendingInvite(), open = session.get(PENDING_OPEN);
+  const link = invite?.token ? { kind: 'connect', name: invite.name || '' }
+    : open?.startsWith('post:') ? { kind: 'post', title: mailView()?.posts?.get(open.slice(5))?.title || '' }
+    : null;
+  if (!link) return false;
+  session.set(WELCOME_LINK, JSON.stringify(link));
+  leaving = true;
+  location.replace('/about');
+  return true;
+}
 // The feedback page needs an account (posts are filed under it), so anyone else signs in first and lands there after.
 function openFeedback() {
   if (signedIn()) return go('feedback');
@@ -1187,7 +1203,7 @@ function keepStorage() {
   navigator.storage?.persisted?.().then(kept => kept || navigator.storage.persist()).catch(() => {});
 }
 
-async function enterApp(tab = 'discover') {
+async function enterApp(tab = 'discover', { created = false } = {}) {
   keepStorage();
   await refreshMe();
   await vault.load(api);
@@ -1196,6 +1212,7 @@ async function enterApp(tab = 'discover') {
   await loadMail().catch(err => console.warn(err));
   syncAudiences().catch(err => console.warn(err));
   signedInHere();
+  if (created && welcomeAbout()) return;
   state.tab = tab; state.chat = null;
   if (!openPending()) render();
   offerPendingInvite();
@@ -3669,6 +3686,7 @@ setInterval(async () => {
 // Boot: restore the session and, if this browser still holds the keys, the vault.
 initMail(api);
 await Promise.all([api('/api/config').then(c => { state.config = c; }, () => {}), loadBuiltinWords()]);
+session.drop(WELCOME_LINK); // back from the About page (or never there): the app takes it from here
 // Deep links, remembered through sign-in and taken out of the address bar: an invitation (#invite=…), a screen to
 // open (?open=…, from a notification or the About page's Feedback link; see openScreen), and a public post
 // (?post=<pid>, see postLink).
@@ -3690,8 +3708,8 @@ if (state.config.authMode === '6j0' && hasIdCallback()) {
   // Back from the 6j0.org ID server with a token and this app's key.
   try {
     const res = await finishIdSignIn(api);
-    await enterApp(res.created ? 'profile' : 'discover');
-    toast(res.created ? 'Account created!' : 'Welcome back!');
+    await enterApp(res.created ? 'profile' : 'discover', { created: res.created });
+    if (!leaving) toast(res.created ? 'Account created!' : 'Welcome back!');
   } catch (e) {
     // The sign-in page with the reason, not straight back to the ID server.
     noAutoSignIn = true;

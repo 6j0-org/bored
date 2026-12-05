@@ -5,7 +5,7 @@ import {
 } from './secure.js';
 import { locationHtml, mountLocationField, pickLocation, PIN_SVG, parseLatLon } from './location.js';
 import { mountFeedback } from './feedback.js';
-import { parseWhen, parseEnd, shiftEnd, repeatOptions, whenLabel as fmtWhen, localToday, occursBetween, sunsetAt } from './when.js';
+import { parseWhen, parseEnd, shiftEnd, repeatOptions, whenLabel as fmtWhen, localToday, occursBetween, sunsetAt, nextOccurrence, wallNow } from './when.js';
 import {
   initMail, resetMail, loadMail, mailView, requestJoin, sendOn, pass, unpass, deletePassed, savePost, setPostStatus, reshare,
   invitesForMe, answerInvite, sendInvite, declinedInvites, keysFor, myInboxTokens, setGuests, setHostGuests, hostGuestsOf,
@@ -759,7 +759,7 @@ function mountDeck(root, { items, renderCard, onSwipe, yesLabel, noLabel, empty,
   root.querySelector('.round.yes').onclick = () => decide(true);
   root.querySelector('.round.no').onclick = () => decide(false);
   mountDeck.keyHandler = (e) => {
-    if (e.target.matches('input, textarea, select') || document.querySelector('.overlay, .sheet')) return;
+    if (e.target.matches('input, textarea, select') || document.querySelector('.overlay, .sheet, .card-menu:popover-open')) return;
     if (e.key === 'ArrowRight') decide(true);
     if (e.key === 'ArrowLeft') decide(false);
   };
@@ -793,16 +793,15 @@ function mountPile(el, { items, renderCard, label, onChange, onDelete, yesLabel,
   el.hidden = !items.length;
   el.innerHTML = !items.length ? '' : `
       <h2 class="section-title pile-title">Discard Pile</h2>
-      <p class="note">Changed your mind? Swipe a card again, or use its button.${onDelete ? ' Delete one to clear it out of here for good.' : ''}</p>
+      <p class="note">Changed your mind? Swipe a card again, or use its button.${onDelete ? ' Delete one (in its ⋯ menu) to clear it out of here for good.' : ''}</p>
       <div class="pile-list">${items.map((it, i) => {
         const [cls, text] = label(it);
         return `
         <div class="card flat pile-card ${it.yes ? 'in' : 'pass'}" data-i="${i}">
           <div class="stamp yes">${esc(yesLabel)}</div><div class="stamp no">${esc(noLabel)}</div>
           <span class="label ${cls}">${esc(text)}</span>
-          ${renderCard(it)}
+          ${renderCard(it, { menu: onDelete ? [['Delete', 'data-delete', true]] : [] })}
           <div class="pile-actions">
-            ${onDelete ? '<button type="button" class="btn small" data-delete>Delete</button>' : ''}
             <button type="button" class="btn small" data-flip>Change to ${esc(it.yes ? noLabel : yesLabel)}</button>
           </div>
         </div>`;
@@ -1511,18 +1510,90 @@ function whereHtml(e) {
   return e.online === 1 ? 'Online' : e.online === 2 ? `${place || 'In person'} and online` : place;
 }
 
+// A card's "⋯" menu, at the right of its people line: what can be done with the post. It's a popover, so the card
+// doesn't clip it and a swipe doesn't drag it. items: [label, attributes, last] for each button; the views find the
+// buttons by their data-* attributes, as they did when the buttons sat on the card. last: goes at the end (removing
+// or leaving). Picking one closes the menu, and so does scrolling, Escape, or a tap anywhere else.
+let menuSeq = 0;
+function cardMenu(items, title) {
+  if (!items.length) return '';
+  const id = `card-menu-${++menuSeq}`;
+  return `<button type="button" class="meatball" popovertarget="${id}" aria-label="More for “${esc(title)}”" title="More">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>
+    <div class="card-menu" id="${id}" popover>${items.map(([label, attrs]) => `<button type="button" ${attrs}>${esc(label)}</button>`).join('')}</div>`;
+}
+// Open under its button, right-aligned with it, or above it when the button is low on the screen. Placed before it
+// shows (beforetoggle), so it never flashes in the middle of the screen; that's too soon to measure it, so it's
+// anchored by the edge nearest the button instead.
+document.addEventListener('beforetoggle', (e) => {
+  const menu = e.target;
+  if (!menu.classList?.contains('card-menu') || e.newState !== 'open') return;
+  const b = document.querySelector(`[popovertarget="${menu.id}"]`)?.getBoundingClientRect();
+  if (!b) return;
+  const below = b.bottom < innerHeight * 0.6;
+  Object.assign(menu.style, {
+    right: `${Math.max(8, document.documentElement.clientWidth - b.right)}px`, left: 'auto',
+    top: below ? `${b.bottom + 4}px` : 'auto', bottom: below ? 'auto' : `${innerHeight - b.top + 4}px`,
+  });
+}, true);
+document.addEventListener('click', (e) => { e.target.closest('.card-menu > button')?.parentElement.hidePopover(); });
+addEventListener('scroll', (e) => {
+  if (e.target.closest?.('.card-menu')) return;
+  document.querySelectorAll('.card-menu:popover-open').forEach(m => m.hidePopover());
+}, { capture: true, passive: true });
+
+// Duplicate a post, mine or anyone's I can see (live, past, or cancelled): a new post form filled in with its
+// details, to tweak and post as my own. My own private post keeps who it was shared with; someone else's starts with
+// nobody picked. A start that's passed moves ahead to one still to come, the end moved with it: a repeating post's
+// next date, and a one-time post's same day of the week and time, by whole weeks, so it's ready for "again next week".
+function duplicatePost(pid) {
+  const p = mailView()?.posts?.get(pid);
+  if (!p) return toast("That post isn't here anymore.");
+  const own = vault.data.posts?.[pid];
+  let { when_text: when = '', end_text: end = '' } = p;
+  const w = parseWhen(when);
+  if (w?.rule && w.start <= wallNow()) {
+    const next = nextOccurrence(when, end, wallNow());
+    if (next) ({ when_text: when, end_text: end } = next);
+  } else if (w && !w.rule) {
+    const nowMs = Date.parse(`${wallNow()}Z`); // wall clock, like w.date
+    const WEEK = 7 * 86400000, weeks = w.date.getTime() > nowMs ? 0 : Math.ceil((nowMs - w.date.getTime() + 1) / WEEK);
+    if (weeks) {
+      const start = new Date(w.date.getTime() + weeks * WEEK).toISOString().slice(0, 16);
+      end = end ? shiftEnd(when, start, end) : '';
+      when = start;
+    }
+  }
+  openPostSheet({
+    title: p.title, details: p.details, tags: p.tags || [], location: p.location, location_name: p.location_name,
+    online: p.online, when_text: when, end_text: end, cost_amount: p.cost_amount, cost_currency: p.cost_currency,
+    max_attendees: p.max_attendees, max_guests: p.max_guests,
+    visibility: own || p.kind === 'public' ? p.kind : undefined, // someone else's private post: the usual default
+    audience: own?.audience || undefined,
+  }, { heading: 'Duplicate post' });
+}
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-duplicate]');
+  if (b) duplicatePost(b.dataset.duplicate);
+});
+
 // A Discover card: each detail has a label, and no emoji. who: HTML for the people line at the bottom, in place of
-// the host's (Plans says who's going), which also has a button to report the post or block its host. mine: it's my
-// own post. Someone else's post has the words my filters catch starred out.
-function eventCard(t, { who = null, mine = false } = {}) {
+// the host's (Plans says who's going). mine: it's my own post. Someone else's post has the words my filters catch
+// starred out. menu: the view's own items for the card's "⋯" menu (cardMenu), which also has Duplicate (signed in),
+// and on someone else's card in Discover, Share (public) and Report or block.
+function eventCard(t, { who = null, mine = false, menu = [] } = {}) {
   const fact = (label, value) => `<dt>${label}</dt><dd>${value}</dd>`;
   // My own post is shown as I wrote it, with a note naming the words others see starred out (starredNote).
   const starred = mine ? starredNote(t) : '';
   if (!mine) t = { ...t, title: clean(t.title), details: clean(t.details), location_name: clean(t.location_name), tags: t.tags.map(clean) };
-  const report = !mine && who === null && t.post?.pid && state.me && hasKeys()
-    ? `<button type="button" class="link report-link" data-report="${esc(t.post.pid)}">Report or block</button>` : '';
-  const share = !mine && who === null && t.visibility === 'public' && t.post?.pid
-    ? `<button type="button" class="link share-link" data-share-post="${esc(t.post.pid)}">Share</button>` : '';
+  const pid = t.post?.pid ? esc(t.post.pid) : '', signedIn = Boolean(state.me && hasKeys());
+  const items = [
+    ...(!mine && who === null && t.visibility === 'public' && pid ? [['Share', `data-share-post="${pid}"`]] : []),
+    ...menu.filter(m => !m[2]),
+    ...(pid && signedIn ? [['Duplicate', `data-duplicate="${pid}"`]] : []),
+    ...menu.filter(m => m[2]),
+    ...(!mine && who === null && pid && signedIn ? [['Report or block', `data-report="${pid}"`]] : []),
+  ];
   return `
     <div class="body">
       <h2>${esc(t.title)}</h2>
@@ -1538,7 +1609,8 @@ function eventCard(t, { who = null, mine = false } = {}) {
       ${t.details ? `<div class="details">${linkify(t.details)}</div>` : ''}
       ${starred}
       <div class="who">${who ?? `${personAvatar(t.host.guid, '', { pid: t.post?.pid, icon: t.host.icon })}
-        <div>${contactName(t.host.guid) ? `<b>${esc(contactName(t.host.guid))}</b>` : ''}</div>${share || report ? `<span class="card-links">${share}${report}</span>` : ''}`}
+        <div>${contactName(t.host.guid) ? `<b>${esc(contactName(t.host.guid))}</b>` : ''}</div>`}
+        ${cardMenu(items, t.title)}
       </div>
     </div>`;
 }
@@ -1559,12 +1631,15 @@ function distanceKm({ lat, lon }, location) {
   const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat * rad) * Math.cos(m[1] * rad) * Math.sin(dLon / 2) ** 2;
   return 12742 * Math.asin(Math.sqrt(a)); // Earth's mean diameter, km
 }
+// A repeating post is for its own date only (the next one will be a post of its own), so the date filters look at
+// that date and not the ones after it.
+const ownDate = (s) => String(s ?? '').split(';')[0];
 function mailPostMatches(p) {
   const tags = state.discoverTags, costs = state.discoverCosts, near = state.discoverNear;
   const km = near && state.discoverRadius ? state.discoverRadius * kmPerUnit() : 0, online = state.discoverOnline;
   if (tags.size && !(p.tags || []).some(t => tags.has(t))) return false;
   if (costs.size && !costs.has(p.cost_amount > 0 ? 'paid' : 'free')) return false;
-  if (state.discoverDate) { const [from, to] = dateFilterRange(state.discoverDate); if (!occursBetween(p.when_text, from, to, p.end_text)) return false; }
+  if (state.discoverDate) { const [from, to] = dateFilterRange(state.discoverDate); if (!occursBetween(ownDate(p.when_text), from, to, p.end_text)) return false; }
   if (km || online) return (km && distanceKm(near, p.location) <= km) || (online && p.online > 0);
   return true;
 }
@@ -1577,7 +1652,7 @@ function postCounts(posts) {
   return {
     tags: [...tags].map(([tag, count]) => ({ tag, count })).sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag)),
     costs: Object.keys(COST_FILTERS).map(c => ({ cost: c, count: posts.filter(p => cost(p) === c).length })),
-    dates: Object.keys(DATE_FILTERS).map(key => { const [from, to] = dateFilterRange(key); return { key, count: posts.filter(p => occursBetween(p.when_text, from, to, p.end_text)).length }; }),
+    dates: Object.keys(DATE_FILTERS).map(key => { const [from, to] = dateFilterRange(key); return { key, count: posts.filter(p => occursBetween(ownDate(p.when_text), from, to, p.end_text)).length }; }),
     distances: near ? RADII.map(r => ({ km: r * kmPerUnit(), count: posts.filter(p => distanceKm(near, p.location) <= r * kmPerUnit()).length })) : [],
     online: posts.filter(p => p.online > 0).length,
   };
@@ -2292,8 +2367,8 @@ async function viewPlans(v) {
       ${guestsLine(m)}
       ${m.last_message && !isBlocked({ guid: m.other }) ? `<small>${esc(clean(m.last_message))}</small>` : ''}</div>`;
   // Someone who asked to join can change who they're bringing while they're in or waitlisted.
-  const guestsButton = (m) => m.role === 'attendee' && ['accepted', 'waitlisted'].includes(m.status) && m.post.max_guests > 0
-    ? `<button class="btn ghost small" data-guests-ch="${esc(m.ch)}">Guests${m.state.guests?.length ? ` (${m.state.guests.length})` : ''}</button>` : '';
+  const guestsItem = (m) => m.role === 'attendee' && ['accepted', 'waitlisted'].includes(m.status) && m.post.max_guests > 0
+    ? [[`Guests${m.state.guests?.length ? ` (${m.state.guests.length})` : ''}`, `data-guests-ch="${esc(m.ch)}"`]] : [];
   // A plan I'm hosting that's still on can be edited, like it can from Your posts.
   const hosted = (m) => m.role === 'host' && m.status === 'accepted'
     && (mail?.hosting || []).find(h => h.post.pid === m.post.pid && LIVE.includes(h.status));
@@ -2304,18 +2379,16 @@ async function viewPlans(v) {
     <div class="card flat plan-card" data-search-item role="button" tabindex="0" data-id="${m.id}" aria-label="Chat about ${esc(m.title)}${unreadText}">
       ${unread ? `<span class="badge unread" aria-hidden="true">${unread}</span>` : ''}
       <span class="label ${cls}">${esc(text)}</span>
-      ${eventCard(mailCard(m.post), { who: who(m), mine: m.role === 'host' })}
-      ${deletable ? `<div class="card-actions"><button class="btn small" data-delete-plan="${esc(m.ch)}">Delete</button></div>`
-        : hosted(m) ? `<div class="card-actions"><button class="btn ghost small" data-edit-plan="${esc(m.post.pid)}">Edit</button></div>`
-        : guestsButton(m) ? `<div class="card-actions">${guestsButton(m)}</div>` : ''}
+      ${eventCard(mailCard(m.post), { who: who(m), mine: m.role === 'host', menu: deletable ? [['Delete', `data-delete-plan="${esc(m.ch)}"`, true]]
+        : hosted(m) ? [['Edit', `data-edit-plan="${esc(m.post.pid)}"`]] : guestsItem(m) })}
     </div>`;
   };
   // Waitlist cards have no chat yet: that opens when a spot does and they're matched.
   const waitCard = (m) => `
     <div class="card flat plan-card waiting" data-search-item>
       <span class="label warn">${m.waitlist_pos ? `Waitlist #${m.waitlist_pos}` : 'Waitlist'}</span>
-      ${eventCard(mailCard(m.post), { who: `${personAvatar(m.other)}<div>${contactName(m.other) ? `<b>Hosted by ${esc(contactName(m.other))}</b>` : ''}${guestsLine(m)}</div>` })}
-      <div class="card-actions">${guestsButton(m)}<button class="btn small" data-leave-ch="${esc(m.ch)}">Leave</button></div>
+      ${eventCard(mailCard(m.post), { who: `${personAvatar(m.other)}<div>${contactName(m.other) ? `<b>Hosted by ${esc(contactName(m.other))}</b>` : ''}${guestsLine(m)}</div>`,
+        menu: [...guestsItem(m), ['Leave the waitlist', `data-leave-ch="${esc(m.ch)}"`, true]] })}
     </div>`;
   // The search matches what's on the cards: the plan, who's in it, and the newest message.
   v.innerHTML = `
@@ -2604,7 +2677,9 @@ function whenInputs(v = '', end = '') {
         ${quickPicks('end', END_PICKS)}
         <input id="${endId}" name="end_text" type="datetime-local" value="${esc(e?.end ?? '')}" min="${esc(w?.start ?? '')}"></div>
       <label>Repeats
-        <select name="when_repeat" ${w ? '' : 'disabled'}>${repeatOptionsHtml(w?.start, w?.repeat.kind)}</select></label>`;
+        <select name="when_repeat" ${w ? '' : 'disabled'}>${repeatOptionsHtml(w?.start, w?.repeat.kind)}</select></label>
+      <p class="note">A repeating post is one date at a time. When it's over, the next date is posted on its own, with
+        nobody in it yet, and anyone who was in is marked as done.</p>`;
 }
 // New date → new repeat choices, keeping the same kind of repeat where it still exists. "The Nth weekday" and
 // "the last weekday" stand in for each other, since a date near the end of a month may offer only one of them.
@@ -2883,11 +2958,12 @@ function mountTagEditor(root, suggestions = TAGS) {
 }
 
 // Bottom sheet with the post form. With t.id it edits that post; without, it creates a new one pre-filled from t.
-function openPostSheet(t = {}) {
+// heading: the sheet's title for a new one ("New post" unless given).
+function openPostSheet(t = {}, { heading = 'New post' } = {}) {
   const editing = Boolean(t.id);
   const { sheet, close } = openSheet(`
     <form class="stack panel post-form" id="sheetForm">
-      <h2>${editing ? 'Edit post' : 'New post'}</h2>
+      <h2>${editing ? 'Edit post' : esc(heading)}</h2>
       ${eventFormFields(t)}
       ${editing && t.matched ? `<p class="note">Anyone you've matched with will get a message about what changed and be asked to re-confirm.</p>` : ''}
       ${editing ? '' : `<p class="note">Tweak anything you like, then post it.</p>`}
@@ -3003,14 +3079,12 @@ async function viewPost(v) {
     return `
         <div class="card flat post-card" data-search-item data-id="${t.id}">
           <span class="label ${cls}">${esc(text)}</span>
-          ${eventCard(mailCard(t), { who: who(t), mine: true })}
-          <div class="card-actions">${t.status !== 'past' ? `
-            ${t.visibility === 'public' ? `<button class="btn ghost small" data-share-post="${esc(t.pid)}">Share</button>` : ''}
-            <button class="btn ghost small" data-host-guests="${esc(t.pid)}">Guests${t.hostGuests ? ` (${t.hostGuests})` : ''}</button>
-            <button class="btn ghost small" data-edit="${t.id}">Edit</button>
-            <button class="btn small" data-del="${t.id}">Remove</button>`
-            : `<button class="btn small" data-delete-post="${esc(t.pid)}">Delete</button>`}
-          </div>
+          ${eventCard(mailCard(t), { who: who(t), mine: true, menu: t.status !== 'past' ? [
+            ...(t.visibility === 'public' ? [['Share', `data-share-post="${esc(t.pid)}"`]] : []),
+            ['Edit', `data-edit="${t.id}"`],
+            [`Guests${t.hostGuests ? ` (${t.hostGuests})` : ''}`, `data-host-guests="${esc(t.pid)}"`],
+            ['Remove', `data-del="${t.id}"`, true],
+          ] : [['Delete', `data-delete-post="${esc(t.pid)}"`, true]] })}
         </div>`;
   };
   v.innerHTML = `

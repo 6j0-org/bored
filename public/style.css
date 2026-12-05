@@ -308,7 +308,7 @@ textarea.details-input { min-height: 160px; } /* the post's Details: twice the u
 /* Buttons are centered by default: one on a line of its own (in a section, a form, or any other block) sits in the
    middle. Rows and grids of controls place their own buttons, and stacks (.stack, the sheets' forms) stretch them
    across, so they're left out. :where() keeps this easy to override. */
-:where(:not(.two, .actions, .card-actions, .pile-actions, .fb-actions, .chat-head, .composer, .map-zoom, .tour-actions,
+:where(:not(.two, .actions, .pile-actions, .fb-actions, .chat-head, .composer, .map-zoom, .tour-actions,
   .who, .stack, .guest-warning, .row)) > .btn { display: block; width: fit-content; max-width: 100%; margin-inline: auto; }
 /* A button alone in a pair (e.g. "Turn on notifications", before there's a "Send a test" beside it) fills the row. */
 .two > .btn:only-child { grid-column: 1 / -1; }
@@ -391,7 +391,7 @@ textarea.details-input { min-height: 160px; } /* the post's Details: twice the u
 .card.flat .label.pass { background: #a8432c; }
 .card.flat .label.warn { background: #9a6b12; }
 .card.flat .label.done { background: #6b5a48; }
-.card-actions, .pile-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 0 20px 16px; }
+.pile-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 0 20px 16px; }
 /* The discard pile: sideways drags re-swipe a card. */
 .pile-card.pass { opacity: .85; }
 .pile-card .stamp { z-index: 2; pointer-events: none; }
@@ -660,10 +660,25 @@ a.map-link { text-underline-offset: 2px; }
 
 /* ---------- moderation ---------- */
 /* Report or block (on cards, Discover's hidden-posts note), and Profile → Moderation (moderationHtml in app.js). */
-/* Share and Report or block, at the right of a card's host line */
-.who .card-links { margin-left: auto; flex: none; display: flex; gap: 14px; }
-.who .card-links .link { font-size: .8rem; color: var(--muted); }
-.who .card-links .link:hover { color: var(--text); }
+/* A card's "⋯" menu (cardMenu in app.js), at the right of its people line: Share, Edit, Duplicate, Remove, Report or
+   block, and so on. The button opens something without changing anything, so it's outlined in brown like .btn.ghost,
+   round so it reads as a menu rather than an action. The menu is a popover in the top layer, placed by app.js (fixed,
+   next to its button), so the card can't clip it. Its items are plain rows of text: a list to pick from. */
+.who .meatball {
+  margin-left: auto; flex: none; width: 34px; height: 34px; padding: 0; display: grid; place-items: center;
+  background: transparent; color: var(--text); border: 1.5px solid var(--wood-line); border-radius: 999px;
+}
+.who .meatball svg { width: 18px; height: 18px; fill: currentColor; }
+.who .meatball:hover, .who .meatball:focus-visible { background: var(--bg); }
+.card-menu {
+  position: fixed; inset: auto; margin: 0; padding: 4px; min-width: 170px;
+  background: var(--surface); color: var(--text); border: 1.5px solid var(--wood-line); border-radius: 10px; box-shadow: var(--shadow);
+}
+.card-menu:popover-open { display: flex; flex-direction: column; }
+.card-menu button {
+  background: none; border: 0; border-radius: 6px; padding: 10px 12px; text-align: left; font-size: .95rem; color: var(--text);
+}
+.card-menu button:hover, .card-menu button:focus-visible { background: var(--bg); outline: none; }
 .mod-note { margin: 0 0 10px; }
 .msg.hidden-msg { color: var(--muted); font-style: italic; }
 .sub-title { font-size: .95rem; font-weight: 700; margin: 14px 0 0; text-align: center; }

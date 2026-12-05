@@ -23,7 +23,7 @@ const stamp = (d) => d.toISOString().replace(/[-:]/g, '').replace(/\.\d+/, ''); 
 // e: { id, title, details?, location? ("lat,lon"), location_name?, online? (0 in person, 1 online, 2 both), when_text,
 // end_text? }. Returns the file's text, or null without a valid time.
 // Times are "floating" (no zone), like the post itself: 6:30 PM wherever you are. A post without an end time gets an
-// hour. With a repeat, each occurrence lasts as long as the first (DTEND sets the length).
+// hour. A repeating post is for its own date only (the next date is a post of its own), so there's no RRULE.
 export function icsFor(e, { origin = location.origin } = {}) {
   const w = parseWhen(e.when_text);
   if (!w) return null;
@@ -36,7 +36,6 @@ export function icsFor(e, { origin = location.origin } = {}) {
     `DTSTAMP:${stamp(new Date())}`,
     `DTSTART:${w.start.replace(/[-:]/g, '')}00`,
     end ? `DTEND:${end.end.replace(/[-:]/g, '')}00` : 'DURATION:PT1H',
-    ...(w.rule ? [`RRULE:${w.rule}`] : []),
     `SUMMARY:${text(e.title)}`,
     ...(e.details ? [`DESCRIPTION:${text(e.details)}`] : []),
     ...(e.online === 1 ? ['LOCATION:Online'] : []),

@@ -185,7 +185,7 @@ Discover, Confirm, and Plans refresh when you scroll back up to the top of the p
 while you're already there; the page gives a little bump when it does. Refreshing never resets a deck, and swiped
 cards stay gone from it, so the decks have no undo button. Under the Discover deck, the **discard pile** shows the full cards you passed on or are still
 waiting to hear back about, newest first, labelled "I'm in" or "Pass". Swipe one again (or use its button) to change
-your mind: a pass becomes a request to join, and a request the host hasn't answered yet is taken back. **Delete** clears
+your mind: a pass becomes a request to join, and a request the host hasn't answered yet is taken back. **Delete** (in the card's "⋯" menu) clears
 a card out of the pile for good (it stays out of the deck too; deleting a request you're waiting on takes it back first). **Confirm** has
 a discard pile too: requests to join you said no to, waitlisted, or said yes to (until you've chatted), and connection
 requests and invitations you said no to. Swipe one again to change your answer. **Plans** shows the full card for each
@@ -193,6 +193,22 @@ match; click one to open its chat, which is also where a match is changed once y
 from a discard pile, from Past in **Plans**, and from your own posts in **Posts** (Remove for a post that's still
 on, which tells everyone; Delete for one that's done). A plan that's still on has no Delete: say "Can't make it"
 first, which moves it to Past. Deleting a past plan or post only hides it from you, on all your devices.
+
+What can be done with a card's post is in its **"⋯" menu**: Share, Edit, Guests, Remove or Delete, Leave the
+waitlist, and Report or block, as they apply. Every card also has **Duplicate**, in the deck, the discard pile, Plans,
+and Posts, for your own posts and anyone else's, live or past: it opens a new post form filled in with that post's
+details, to tweak and post as your own. Your own private post keeps who it was shared with. A one-time post whose
+start has passed moves ahead by whole weeks to the next one still to come, so "again next week" is one tap.
+
+**Repeating posts** are one date at a time. A post that repeats ("Every Wednesday", "The 2nd Saturday of every
+month", and so on) is for its own date, and its card says so first ("Wed, Nov 25, 6:30 PM · Every Wednesday"). Once
+that date is over (at its end time, or with none, at midnight after it starts, but at least 3 hours after), the
+host's browser posts the next date as a new post: same details and audience, nobody in it yet, and a fresh start
+for everyone, including people who passed on the last one. The old date becomes past and anyone still in it is marked
+as done, so it moves to Past in their Plans. Only one date in a series is live at a time. Dates missed while
+the host's browser was closed are skipped. Since posts are signed by the host's own browser, the next date is posted
+the next time the host opens Bored (or has it open) after the last one ends, not by the server. To end a series,
+Remove its live post, or edit it to not repeat.
 
 A post stays in the deck until it reaches its max attendees; after that, saying yes joins its waitlist, and people
 move off the waitlist in order as spots open. Posts with no limit stay open until the host removes them.
@@ -206,7 +222,7 @@ enough room, saying yes waitlists the group, and a group comes off the waitlist 
 can go first). Lowering the guest limit stops extra guests from counting. Posts are
 **private** by default: only the contacts and groups (contact tags) the host picks can see them. Until someone has a
 contact (both people said yes to an invitation), new posts are public. **Public** posts show for everyone signed in. A post stays public or private once it's posted.
-A public post can be shared as a link (`/?post=<pid>`, from **Share** on its card in Post or Discover). Opening it,
+A public post can be shared as a link (`/?post=<pid>`, from **Share** in its card's "⋯" menu in Post or Discover). Opening it,
 after signing in if need be, shows that post first in Discover, whatever the search and filters say. Private posts
 have no link: only the people they're shared with can read them.
 

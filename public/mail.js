@@ -28,6 +28,7 @@ import {
 } from './secure.js';
 import { derive, nextMessage, LIVE, cleanGuests, guestsFor, MAX_GUEST_NAME } from './posts.js';
 import { changedFields } from './postfields.js';
+import { wallNow } from './when.js';
 
 let api = null;
 export const initMail = (apiFn) => { api = apiFn; };
@@ -218,11 +219,13 @@ function replay() {
     passedAt: hasKeys() ? vault.data.passedAt || {} : {},
     deleted: hasKeys() ? vault.data.deleted || [] : [],
     hostGuests: hasKeys() ? Object.fromEntries(Object.entries(vault.data.posts || {}).map(([pid, p]) => [pid, (p.guests || []).length])) : {},
+    now: wallNow(),
   });
 }
 
 // What happens on its own after reading: say hello after a match, add the other person to contacts, and (as host)
-// move people off the waitlist and keep each post's status right. True if anything was sent.
+// move people off the waitlist, keep each post's status right, and post each series' next date. True if anything was
+// sent.
 async function act_() {
   let sent = false;
   // Matching doesn't make people contacts: both have to say yes to an invitation to connect (see inviteToConnect in
@@ -242,6 +245,8 @@ async function act_() {
     try {
       if (t.type === 'promote') await sendOn(t.ch, { type: 'answer', status: 'accepted' });
       else if (t.type === 'status') await setPostStatus(t.pid, t.status);
+      else if (t.type === 'happened') await sendOn(t.ch, { type: 'happened' });
+      else if (t.type === 'next') await postNext(t);
       sent = true;
     } catch (e) { console.warn('todo', e); }
   }
@@ -422,6 +427,25 @@ export async function savePost({ pid, kind, fields, audience, guids = [], status
   }
   view = replay();
   return { post, shared: reach.length, missing: guids.length - reach.length, notified };
+}
+
+// A series' next date (see "Series" in public/posts.js): the same post as a new one, with its new start and end, to the
+// same audience, and nobody in it yet (the host's own added guests aren't carried over either). Then the date it
+// follows is over: whoever was still in it was there, and it's past. If that part fails, the next replay asks again
+// (derive's todo for a followed post), and the new date is never posted twice, since it says which post it follows.
+async function postNext({ pid, when_text, end_text }) {
+  // Read the vault again first: another of my devices may have just posted it.
+  vault._sealed = null; await vault.load(api);
+  const followed = Object.values(vault.data.posts || {}).some(x => { try { return JSON.parse(x.record.body).prev === pid; } catch { return false; } });
+  const p = vault.data.posts?.[pid];
+  if (!p || followed) return;
+  const { pid: _pid, v: _v, created: _c, status: _s, reply: _r, kind, ...fields } = JSON.parse(p.record.body);
+  await savePost({ kind, fields: { ...fields, when_text, end_text, prev: pid }, audience: p.audience, guids: p.sharedWith });
+  const h = view.hosting.find(x => x.post.pid === pid);
+  for (const r of h?.requests.filter(x => x.status === 'accepted') || []) {
+    try { await sendOn(r.id, { type: 'happened' }); } catch (e) { console.warn('happened', e); }
+  }
+  await setPostStatus(pid, 'past');
 }
 
 // A new status for a post I host (full, open, past, or cancelled to remove it), to the same audience.

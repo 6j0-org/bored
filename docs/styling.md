@@ -38,7 +38,7 @@ Add `.small` for a compact version of either button (`.btn.small`, `.btn.ghost.s
 chat headers.
 
 Buttons are centered by default: one on a line of its own sits in the middle at its natural width. Rows and grids of
-controls (`.two`, `.actions`, `.card-actions`, a chat's header, and the others listed in `public/style.css`) place
+controls (`.two`, `.actions`, `.pile-actions`, a chat's header, and the others listed in `public/style.css`) place
 their own buttons, stacks (`.stack`, the sheets' forms) stretch them across, and a button alone in a `.two` fills the
 row. A new row or grid that holds buttons goes in that list. A notice (`.notice`) has 12px of space before a button or
 form right after it.
@@ -105,14 +105,19 @@ buttons. They're much bigger than buttons, too, and full of details rather than 
   - `.label.pass` (rust): you said no, or it's off (Pass, No thanks, Cancelled).
   - `.label.warn` (amber): waiting on something (2 interested, Waitlist, Re-confirm?).
   - `.label.done` (dark): over or neutral (Done, Dropped out, Looking).
-- A flat card's buttons go in `.card-actions` (or `.pile-actions`), under the card's content, right-aligned.
+- What can be done with a card's post (Share, Edit, Guests, Duplicate, Remove or Delete, Leave the waitlist, and
+  Report or block) goes in its **"⋯" menu** (`.meatball`, `cardMenu` in `public/app.js`), at the right of the card's
+  people line, on every card: the deck, the discard pile, Plans, and Posts. The button is a round brown outline (it
+  only opens the menu); the menu is a popover of plain text rows, with anything that removes or leaves last.
+- The only buttons left on a flat card are the discard pile's "Change to …" (`.pile-actions`), under the card's
+  content, right-aligned: it's the pile's main action, so it stays in view.
 
 ## Discard pile
 
 Under the Discover and Confirm decks, the discard pile (`.pile`) shows the cards you've already swiped, newest first,
 as flat cards labelled with your answer. A pass is slightly faded (`.pile-card.pass`). Each card has "Change to …"
-to flip your answer, and on Discover, Delete to clear it out for good. Both change something, so both are brown
-filled.
+to flip your answer, a brown filled button since it changes something. On Discover, Delete in the card's "⋯" menu
+clears it out for good.
 
 Cards can only be deleted in three places: a discard pile, Past in Plans, and your own posts in Posts.
 

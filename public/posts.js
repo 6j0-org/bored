@@ -15,6 +15,14 @@
 // - reply is where requests to join go: the host's chat public key and main inbox.
 // A private post reaches the people it's shared with as a `share`, and leaves with an `unshare` ({ pid, v }).
 //
+// Series: a repeating post (a when_text with a repeat rule, public/when.js) is one date at a time. Once its date is
+// over, the host's browser posts the next date as a new post (new pid, nobody in yet) with prev: the pid it follows,
+// then the post it follows becomes past, and everyone still in it is marked as there (`happened`). So only the
+// newest post in a series is live. Removing (cancelling) the live one ends the series; so does editing it to not
+// repeat. A post with a successor is never rolled on again, which also makes this safe to retry. Only a live post
+// rolls on, and a live repeating post doesn't become past on its own when everyone's been marked as there (it waits
+// for its next date to be posted), so marking people as done never stops a series.
+//
 // Requests to join: someone asking to join opens a channel (secure.js channelOf) with a sealed `join`, and every
 // message after that about the request goes over the channel. Two sides, `host` and `attendee`; each message is
 // { type, role, n, seen, id, at, ... }:
@@ -45,6 +53,8 @@
 //              whose text it replaces (the timeline keeps when, as `edited`)
 //   delete     either: accepted or attended, { of }: deletes one of the sender's own chat messages for both sides (the
 //              timeline keeps the line, with no text, and when, as `deleted`); a deleted message can't be edited
+
+import { parseWhen, occurrenceOver, nextOccurrence } from './when.js';
 
 export const POST_STATUSES = ['open', 'full', 'past', 'cancelled'];
 export const LIVE = ['open', 'full'];
@@ -199,6 +209,8 @@ export function nextMessage(channelMessages, role, fields) {
 //             requests first come, first served (when the join arrived)
 //   passed:   pids I swiped no on
 //   deleted:  pids I passed on and then deleted from the discard pile (still passed, so they stay out of the deck)
+//   now:      the host's wall-clock time ("YYYY-MM-DDTHH:MM", wallNow in public/when.js), for rolling series on;
+//             without it, none are
 //
 // Returns { posts, deck, requests, hosting, todo, badges, together }:
 //   posts:    Map pid → newest version, with .signer and .hidden (unshared from me)
@@ -210,12 +222,14 @@ export function nextMessage(channelMessages, role, fields) {
 //   requests: my requests to join (I'm the attendee), newest first: channel state plus post and channel id
 //   hosting:  my posts, each with its requests ({ ...channel state, id, from }), counts, and the status it should have;
 //             from is the GUID of a contact who said who they are when they asked (the loader checks it), else null
-//   todo:     what the host's browser should send: { type: 'promote', ch } and { type: 'status', pid, status }
+//   todo:     what the host's browser should send: { type: 'promote', ch }, { type: 'status', pid, status },
+//             { type: 'next', pid, when_text, end_text } (post a series' next date: see "Series" above), and
+//             { type: 'happened', ch } (someone still in a series date that's been followed by the next one)
 //   badges:   { confirm: requests waiting for my answer, plans: accepted matches on either side }
 //   together: { guid: times we've done something together } (attended, either side)
 //   stats:    { hosted: my posts that happened with someone, attended: posts I went to, helped: different hosts of
 //             posts tagged "help" I went to }
-export function derive({ me, posts = [], channels = [], passed = [], passedAt = {}, deleted = [], hostGuests = {} }) {
+export function derive({ me, posts = [], channels = [], passed = [], passedAt = {}, deleted = [], hostGuests = {}, now = null }) {
   // Posts: per pid, the first signer seen owns it (mine always wins), and the newest version counts.
   const owner = new Map(), latest = new Map(), unshared = new Map();
   for (const e of posts) {
@@ -247,8 +261,9 @@ export function derive({ me, posts = [], channels = [], passed = [], passedAt = 
     return { ...st, guests: guestsFor(st, post), id: c.id, post, closed: !post || !LIVE.includes(post.status) };
   }).sort((a, b) => b.updatedAt - a.updatedAt);
 
-  // Posts I host, with their requests.
+  // Posts I host, with their requests. followed: my posts that a series' next date has been posted after.
   const todo = [];
+  const followed = new Set([...latest.values()].filter(mine).map(p => p.prev).filter(Boolean));
   const hosting = [...latest.values()].filter(mine).map(post => {
     const reqs = replayed.filter(x => x.c.role === 'host' && x.st.pid === post.pid)
       .sort((a, b) => (a.c.opened ?? 0) - (b.c.opened ?? 0) || String(a.c.id).localeCompare(String(b.c.id)))
@@ -261,15 +276,25 @@ export function derive({ me, posts = [], channels = [], passed = [], passedAt = 
     const accepted = n('accepted'), attended = n('attended'), added = Math.max(0, Number(hostGuests[post.pid]) || 0);
     const inPeople = people('accepted'), therePeople = people('attended');
     let status = post.status;
-    if (LIVE.includes(post.status)) {
+    if (followed.has(post.pid) && post.status !== 'cancelled') {
+      // A series date the next one has been posted after: it's over, and whoever was still in was there.
+      status = 'past';
+      for (const r of reqs) if (r.status === 'accepted') todo.push({ type: 'happened', ch: r.id, pid: post.pid });
+      if (post.status !== 'past') todo.push({ type: 'status', pid: post.pid, status });
+    } else if (LIVE.includes(post.status)) {
       // Off the waitlist into open spots in the order people asked, skipping a group that doesn't fit yet (a smaller
       // one behind it may), then open or full (or past, once everyone who matched has been marked as there).
       const max = post.max_attendees ?? null;
       let room = max === null ? Infinity : max - inPeople - therePeople - added, promoted = 0;
       for (const r of reqs) if (r.status === 'waitlisted' && size(r) <= room) { todo.push({ type: 'promote', ch: r.id, pid: post.pid }); room -= size(r); promoted += size(r); }
-      const filled = inPeople + therePeople + added + promoted;
-      status = max === null || filled < max ? 'open' : inPeople + promoted === 0 && therePeople > 0 ? 'past' : 'full';
+      const filled = inPeople + therePeople + added + promoted, repeats = Boolean(parseWhen(post.when_text)?.rule);
+      status = max === null || filled < max ? 'open' : inPeople + promoted === 0 && therePeople > 0 && !repeats ? 'past' : 'full';
       if (status !== post.status) todo.push({ type: 'status', pid: post.pid, status });
+    }
+    // A live repeating post whose date is over: post the next date.
+    if (now && !followed.has(post.pid) && LIVE.includes(post.status) && occurrenceOver(post.when_text, post.end_text, now)) {
+      const next = nextOccurrence(post.when_text, post.end_text, now);
+      if (next) todo.push({ type: 'next', pid: post.pid, ...next });
     }
     return {
       post, requests: reqs, status,

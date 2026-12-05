@@ -335,4 +335,46 @@ for (const before of ['accepted', 'waitlisted', 'pending']) {
   p.max_guests = 0;
   assert.deepEqual(run().hosting[0].requests.find(x => x.id === 'ch2').guests, []);
 }
+// Series: a repeating post is one date at a time. Once its date is over, the host's browser posts the next date
+// (todo next); once that's posted, the old one is past and whoever was still in it was there.
+{
+  const WEEKLY = '2026-11-25T18:30;FREQ=WEEKLY;BYDAY=WE';
+  const p = post('wed', 1, { when_text: WEEKLY, end_text: '2026-11-25T21:00', max_attendees: 2 });
+  const chans = [];
+  const join = (opened) => { const c = channel('wed'); chans.push({ id: 'ch' + opened, role: 'host', opened, c }); return c; };
+  const a = join(1), b = join(2);
+  a.send('host', { type: 'answer', status: 'accepted' });
+  const run = (now, posts = [p]) => derive({ me: { sign: HOST }, posts: posts.map(x => ({ post: x, signer: HOST })),
+    channels: chans.map(x => ({ ...x, messages: x.c.msgs })), now });
+
+  assert.deepEqual(run(null).todo, [], 'without now, nothing rolls');
+  assert.deepEqual(run('2026-11-25T20:00').todo, [], 'not over yet');
+  assert.deepEqual(run('2026-11-25T21:00').todo,
+    [{ type: 'next', pid: 'wed', when_text: '2026-12-02T18:30;FREQ=WEEKLY;BYDAY=WE', end_text: '2026-12-02T21:00' }], 'over at its end');
+  // Dates missed while the host's browser was closed are skipped.
+  assert.equal(run('2026-12-10T09:00').todo[0].when_text, '2026-12-16T18:30;FREQ=WEEKLY;BYDAY=WE');
+  // Marking everyone as there doesn't make a repeating post past on its own (that would end the series).
+  a.send('host', { type: 'happened' });
+  b.send('host', { type: 'answer', status: 'accepted' });
+  b.send('host', { type: 'happened' });
+  assert.equal(run('2026-11-25T20:00').hosting[0].status, 'full');
+  // A one-time post that's over doesn't roll.
+  const once = post('once', 1, { when_text: '2026-11-25T18:30' });
+  assert.deepEqual(run('2026-12-01T00:00', [once]).todo, []);
+  // Removed (cancelled) or already past: no next date.
+  assert.deepEqual(run('2026-11-26T00:00', [{ ...p, status: 'cancelled' }]).todo, []);
+  assert.deepEqual(run('2026-11-26T00:00', [{ ...p, status: 'past' }]).todo, []);
+}
+{
+  // Once the next date is posted: the old one becomes past, whoever's still in it was there, and it never rolls again.
+  const p = post('sat', 1, { when_text: '2026-11-14T10:00;FREQ=MONTHLY;BYDAY=2SA' });
+  const next = post('sat2', 1, { when_text: '2026-12-12T10:00;FREQ=MONTHLY;BYDAY=2SA', prev: 'sat' });
+  const c = channel('sat');
+  c.send('host', { type: 'answer', status: 'accepted' });
+  const r = derive({ me: { sign: HOST }, posts: [p, next].map(x => ({ post: x, signer: HOST })),
+    channels: [{ id: 'chA', role: 'host', opened: 1, messages: c.msgs }], now: '2026-11-20T12:00' });
+  assert.deepEqual(r.todo, [{ type: 'happened', ch: 'chA', pid: 'sat' }, { type: 'status', pid: 'sat', status: 'past' }]);
+  assert.equal(r.hosting.find(h => h.post.pid === 'sat').status, 'past');
+  assert.equal(r.hosting.find(h => h.post.pid === 'sat2').requests.length, 0, 'the next date starts with nobody in it');
+}
 console.log('posts.js: all scripted sequences pass');

@@ -21,12 +21,13 @@ await A.until(`window.__link`);
 const link = await A.ev(`window.__link`);
 assert.ok(link.startsWith(BASE + '/#invite='), link);
 
-// B opens it and asks to connect, suggesting a nickname for themselves.
+// B opens it: the Connect dialog says who's inviting them, and B introduces themselves.
 await B.send('Page.navigate', { url: 'about:blank' }); await wait(300);
 await B.send('Page.navigate', { url: link });
 await B.until(`document.querySelector('.sheet input[name=myName]')`, 30000);
-await B.ev(`(() => { const f = document.querySelector('.sheet form'); f.theirName.value = 'Hal'; f.myName.value = 'Robin, by the creek';
-  f.requestSubmit(); })()`);
+assert.match(await B.ev(`document.querySelector('.sheet').innerText`), /Hal from hiking is inviting you to connect\./);
+assert.equal(await B.ev(`document.querySelector('.sheet input[name=theirName]') === null`), true, "doesn't ask B to name the inviter");
+await B.ev(`(() => { const f = document.querySelector('.sheet form'); f.myName.value = 'Robin, by the creek'; f.requestSubmit(); })()`);
 await B.until(`document.body.innerText.includes('Request sent')`);
 
 // A finds the request in Confirm (the search leaves only it), with B's suggestion in the field.

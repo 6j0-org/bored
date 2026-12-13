@@ -129,7 +129,7 @@ top, HPKE, is a published RFC we transcribed and check against the RFC's own tes
 
 ### 4.1 Signatures
 
-ECDSA P-256 with SHA-256, over `"bored-v1 <kind>\n<text>"`. The `kind` (`post`, `sender`, `hello`) is a domain
+ECDSA P-256 with SHA-256, over `"bored-v1 <kind>\n<text>"`. The `kind` (`post`, `sender`, `hello`, `group`) is a domain
 separator: a signature made for one kind of thing can't be passed off as another. Signatures are the 64-byte r || s
 form WebCrypto produces; the server checks public post signatures with `node:crypto` (`dsaEncoding: 'ieee-p1363'`).
 
@@ -195,6 +195,39 @@ flowchart TD
 Why channels: sealing every reply with HPKE would work, but then the host would need to know the requester's chat
 key, which would reveal who they are. A channel lets the two talk privately *before* either knows who the other is,
 and a symmetric key per channel is cheap.
+
+### 4.5 Group chats
+
+Code: `public/envelope.js` (`groupOf`, `sealGroup`, `openGroup`), `public/posts.js` (`planGroup`, `replayGroup`).
+
+Everyone in a plan (the host, and everyone accepted or marked as there) chats in one group. A channel only joins two
+people, so each plan also has a **group secret**: 32 random bytes the host's browser makes.
+
+```mermaid
+flowchart TD
+  G["group secret<br/>32 random bytes, made by the host"] -->|"HKDF 'bored-v1 group key'"| K["group key, AES-256-GCM"]
+  G -->|"HKDF 'bored-v1 group inbox'"| I["group inbox token<br/>(everyone in the group reads and writes it)"]
+  G -->|"sent in a 'group' message"| C["each member's channel,<br/>with members: [{ guid, chat, sign, inbox }]"]
+```
+
+- **Handing it out.** The host sends `group { secret, members }` over each member's channel. `members` lists each
+  person's GUID and public keys, taken from their `hello` (which the host already checked against their keys). The
+  host sends it again, with the same secret, when someone new joins or says hello.
+- **Signed messages.** Everyone in the group holds the same key, so the key alone can't say who wrote a message. Each
+  message is `{ m, sig }`: the message JSON as text, and an ECDSA signature over it (kind `group`) together with a
+  hash of the group secret, so it can't be replayed into another group. Members check it with the sender's keys:
+  a contact's pinned keys first, otherwise the keys in `members`. A message that doesn't check out is dropped.
+- **No key lookups.** Members get each other's keys from the host's `members` list instead of asking the server
+  (`POST /api/keys` needs a session). Asking would tell the server who's in a plan together.
+- **Leaving.** When anyone who had the current secret is no longer in the plan (they dropped out, or the host took
+  back their yes), the host's browser makes a new secret and sends it only to the people still in. They write with
+  the newest secret and still read with the older ones. Someone who left keeps what was said while they were in,
+  and can't read anything after.
+- **Edits and deletions** name the message's random ID, and apply only to the sender's own messages.
+
+Why the host hands out the secret: the host already has a channel with each member, and already decides who's in.
+A tree-based group protocol (MLS) would also give forward secrecy, but it needs much more state and code. The
+trade-offs are in [Known limits](#10-known-limits).
 
 ## 5. Inboxes
 
@@ -273,19 +306,20 @@ sequenceDiagram
   A->>S: hello {GUID, signature} → channel
   H->>S: hello {GUID, signature} → channel
   Note over A,H: each checks the other's hello against the keys for that GUID<br/>(matching doesn't make them contacts: that takes an invitation both accept)
-  A->>S: chat → channel (+ poke to the host's main inbox)
-  H->>S: chat → channel (+ poke to the attendee's main inbox)
+  H->>S: group {secret, members} → each member's channel
+  A->>S: chat, signed → the group's inbox (+ pokes to the other members' main inboxes)
+  H->>S: chat, signed → the group's inbox (+ pokes to the other members' main inboxes)
 ```
 
 - **The host never learns who asked unless they say yes**, or the person asking is already a contact. Declined and pending requests from strangers stay anonymous for good.
 - **The `hello` signs the claimed GUID and a hash of the channel secret**, so it can't be replayed on another channel,
   and it's checked against the keys pinned for that GUID.
 - **Everything after the join** (answers, the waitlist, `update` and `reconfirm` after an edit, `leave`, `happened`,
-  chat, and edits and deletions of chat messages) is a channel message. An edit or a `delete` names one of its
-  sender's own chat messages by that sender's message counter, so every browser applies it to the same message, and
-  nobody can edit or delete the other side's. Deleting hides the message's text in both browsers ("Message deleted"),
-  but the server can't remove the original: it's still in the channel's mail, sealed so only the two people can read
-  it, and a modified client could still show it.
+  and the plan's `group` secret) is a channel message.
+- **Chat happens in the plan's group** (see [4.5](#45-group-chats)), with everyone in it. An edit or a `delete` names
+  one of its sender's own messages by its ID, so nobody can edit or delete someone else's. Deleting hides the
+  message's text for everyone ("Message deleted"), but the server can't remove the original: it's still in the
+  group's mail, sealed so only the group can read it, and a modified client could still show it.
 
 ### 6.4 The waitlist
 
@@ -314,7 +348,7 @@ stateDiagram-v2
   waitlisted --> cancelled: unjoin
   declined --> pending: undo (host)
   waitlisted --> pending: undo
-  accepted --> pending: undo, before any chat
+  accepted --> pending: undo
   accepted --> withdrawn: leave, or reconfirm no (attendee)
   accepted --> attended: happened (host)
 ```
@@ -342,7 +376,8 @@ anything.
 | Who a private post is shared with | No | Only that some main inboxes got some mail. |
 | Who asked to join a post | No | The request is sealed and anonymous. |
 | Answers, waitlists, matches, attendance | No | Channel messages. |
-| Chats | No | Channel messages. |
+| Chats | No | Group chat messages, in an inbox tied to no account. |
+| Who's in a plan together | No | The group's inbox belongs to no account. Pokes do reach each member's main inbox, so timing can link them. |
 | Who sent any message | No | No sender column; HPKE's one-time key hides it. |
 | Which session is sending, as it sends | Yes, in memory | For rate limits; never stored. |
 | Inbox, time, and size of each message | **Yes** | Main inboxes belong to known accounts; channel inboxes don't. |
@@ -393,12 +428,20 @@ These are also tracked in `TODO.md`.
 - **First-use key trust.** A contact's keys are pinned after first use, but the server could lie that first time.
   Fix: safety numbers to compare in person, or key transparency.
 - **Either side of a channel can write as the other.** The channel key is shared. Role checks stop reflection, not a
-  dishonest peer. Fix: per-side keys or per-message signatures.
+  dishonest peer. Fix: per-side keys or per-message signatures. (Group chat messages are signed, so this doesn't apply
+  to them.)
+- **Group chats trust the host for members' keys.** A dishonest host could list a fake key for a member who isn't
+  your contact, and then write as them. Contacts' pinned keys can't be swapped this way.
+- **Leaving a group chat only takes effect when the host's browser runs.** Until then, someone who left can still
+  read new messages. Someone who left can also still write to the old secret's inbox, so other members could see
+  backdated messages from them there.
 - **The server can drop or delay mail.** A drop shows as a gap, but can't be recovered.
 - **Metadata:** inbox, time, size, the sending session as it arrives, and IP addresses. Timing can link a send and a
   read.
 - **No push before a match**, since channel inboxes aren't tied to accounts.
-- **The waitlist moves only while the host's browser is open.**
+- **The waitlist moves only while the host's browser is open.** Someone moved off the waitlist joins the group chat
+  then too. Someone the host accepts joins at once, since the host accepts from their own browser. Chatting itself
+  never needs the host online.
 - **Spam:** anyone can send requests to a public post's host. Rate limits and the browser's rules are the only defense.
   Blocking only catches requests from contacts, since a stranger's request is anonymous by design.
 - **Reports reveal who reported.** Reporting a public post tells the server which account did it, as it arrives.

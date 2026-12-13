@@ -63,7 +63,7 @@ await B.until(`document.getElementById('toast').textContent.includes('Guests upd
 
 // The host's Plans shows the change, and a spot opened up.
 await A.tab('plans');
-await A.until(`${planOf}?.innerText.includes("They're bringing Sam") && !${planOf}?.innerText.includes('unnamed')`, 25000);
+await A.until(`${planOf}?.innerText.includes("is bringing Sam") && !${planOf}?.innerText.includes('unnamed')`, 25000);
 await A.tab('post');
 await A.until(`${cardOf(TITLE)}?.innerText.includes('3/4 matched')`);
 

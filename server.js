@@ -2,7 +2,8 @@ import http from 'node:http';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
+import { brotliCompressSync, gzipSync, constants as zlibConstants } from 'node:zlib';
 import { createHash, createHmac, createPublicKey, randomBytes, randomUUID, verify as verifySignature } from 'node:crypto';
 import { verifyIdToken, verifyDeletionToken, IdTokenError } from './idtoken.js';
 import { postFields } from './public/postfields.js';
@@ -1005,6 +1006,51 @@ const IMPORT_MAP = readFileSync(new URL('./public/index.html', import.meta.url),
 const CSP = `default-src 'self'; script-src 'self' 'sha256-${createHash('sha256').update(IMPORT_MAP).digest('base64')}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://tile.openstreetmap.org; ` +
   "font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 
+// The modules app.js loads, in the order a browser finds them, so index.html can ask for them all at once
+// (<link rel="modulepreload">) instead of one level of imports at a time. Worked out from the files at startup.
+function moduleGraph(entry) {
+  const seen = new Set(), order = [];
+  (function walk(f) {
+    if (seen.has(f)) return;
+    seen.add(f);
+    if (!f.startsWith('vendor/')) {
+      const text = readFileSync(new URL('./public/' + f, import.meta.url), 'utf8');
+      for (const m of text.matchAll(/(?:^|\n)\s*(?:import|export)\s[^;]*?from\s+['"]\.\/([^'"]+)['"]/g)) walk(m[1]);
+    }
+    order.push('/' + f);
+  })(entry);
+  return order;
+}
+const PRELOADS = moduleGraph('app.js').map(u => `  <link rel="modulepreload" href="${u}">`).join('\n');
+
+// Static files: compressed (text only) and tagged with a hash of their content. They're sent with no-cache, so the
+// browser keeps its copy but asks every time whether it's still current: an unchanged file is a tiny 304, and a
+// changed one comes down at once, so no device runs a mix of old and new modules. Only these files are compressed,
+// never API responses, which can mix secrets with what someone else sent (the BREACH attack).
+const COMPRESSIBLE = new Set(['html', 'js', 'mjs', 'css', 'json', 'svg', 'webmanifest']);
+const staticCache = new Map(); // file → { mtime, body, etag, br, gzip }
+async function staticFile(file) {
+  const url = new URL(file, import.meta.url);
+  const { mtimeMs } = await stat(url);
+  const hit = staticCache.get(file);
+  if (hit?.mtime === mtimeMs) return hit;
+  let body = await readFile(url);
+  if (file.endsWith('/index.html')) body = Buffer.from(body.toString('utf8').replace('</head>', `${PRELOADS}\n</head>`));
+  const entry = { mtime: mtimeMs, body, etag: `"${createHash('sha256').update(body).digest('base64url').slice(0, 27)}"` };
+  if (COMPRESSIBLE.has(file.split('.').pop())) {
+    entry.br = brotliCompressSync(body, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11 } });
+    entry.gzip = gzipSync(body, { level: 9 });
+  }
+  staticCache.set(file, entry);
+  return entry;
+}
+// The best encoding the browser accepts: br, then gzip, else none.
+function pickEncoding(req, entry) {
+  const accepted = String(req.headers['accept-encoding'] || '').split(',').map(s => s.trim().split(';'))
+    .filter(([, q]) => !q || !/^q=0(\.0*)?$/.test(q.trim())).map(([e]) => e.toLowerCase());
+  return ['br', 'gzip'].find(e => entry[e] && accepted.includes(e)) || null;
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   try {
@@ -1018,11 +1064,17 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && (STATIC[url.pathname] || VENDOR[url.pathname])) {
       const file = STATIC[url.pathname] ? './public/' + STATIC[url.pathname] : './' + VENDOR[url.pathname];
-      res.writeHead(200, {
-        'Content-Type': MIME[file.split('.').pop()], 'Cache-Control': 'no-cache', 'Vary': 'Cookie',
-        'Content-Security-Policy': CSP, 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
-      });
-      return res.end(await readFile(new URL(file, import.meta.url)));
+      const entry = await staticFile(file), encoding = pickEncoding(req, entry);
+      const headers = {
+        'Content-Type': MIME[file.split('.').pop()], 'Cache-Control': 'no-cache', 'Vary': 'Cookie, Accept-Encoding',
+        'ETag': entry.etag, 'Content-Security-Policy': CSP, 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
+      };
+      const etags = String(req.headers['if-none-match'] || '').split(',').map(t => t.trim().replace(/^W\//, ''));
+      if (etags.includes(entry.etag) || etags.includes('*')) { res.writeHead(304, headers); return res.end(); }
+      const body = encoding ? entry[encoding] : entry.body;
+      if (encoding) headers['Content-Encoding'] = encoding;
+      res.writeHead(200, { ...headers, 'Content-Length': body.length });
+      return res.end(body);
     }
     for (const r of routes) {
       const m = r.method === req.method && url.pathname.match(r.re);

@@ -39,19 +39,34 @@ assert.equal(bv.requests[0].post.status, 'full', 'the status change reached Bob'
 av = await alice.mail.loadMail();
 assert.equal(av.hosting[0].requests[0].hello.attendee.guid, bob.guid, 'Bob revealed after the match');
 
-// Chat both ways.
-await bob.mail.sendOn(bobCh, { type: 'chat', text: 'see you there' });
-await alice.mail.sendOn(req.id, { type: 'chat', text: 'great' });
+// The group chat: Alice's browser opened it when she said yes, and sends it again with Bob in its members once his
+// hello is in.
+assert.ok(bv.requests[0].group, 'Bob has the group chat');
+bv = await bob.mail.loadMail();
+assert.deepEqual(bv.requests[0].group.members.map(p => p.guid).sort(), [alice.guid, bob.guid].sort());
+const firstSecret = bv.requests[0].group.secret;
+assert.equal(av.hosting[0].group.secret, firstSecret);
+const who = (g) => g === alice.guid ? 'alice' : g === bob.guid ? 'bob' : g === carol.guid ? 'carol' : g;
+const chatOf = (p) => p.chat.map(t => [t.text, who(t.guid)]);
+await bob.mail.sendGroup(bv.requests[0].group, { type: 'chat', text: 'see you there' });
+await alice.mail.sendGroup(av.hosting[0].group, { type: 'chat', text: 'great' });
 bv = await bob.mail.loadMail(); av = await alice.mail.loadMail();
-// Alice hadn't read Bob's message when she wrote hers, so they crossed: host first, the same on both sides.
-const chatOf = (st) => st.timeline.filter(t => t.event === 'chat').map(t => [t.text, t.role]);
-assert.deepEqual(chatOf(av.hosting[0].requests[0]), [['great', 'host'], ['see you there', 'attendee']]);
-assert.deepEqual(chatOf(bv.requests[0]), chatOf(av.hosting[0].requests[0]));
-// A reply written after reading comes after.
-await bob.mail.sendOn(bobCh, { type: 'chat', text: 'bringing snacks' });
+assert.deepEqual(chatOf(av.hosting[0]), [['see you there', 'bob'], ['great', 'alice']]);
+assert.deepEqual(chatOf(bv.requests[0]), chatOf(av.hosting[0]));
+// Bob edits his own message; Alice can't edit it.
+const first = bv.requests[0].chat[0];
+await bob.mail.sendGroup(bv.requests[0].group, { type: 'edit', of: first.id, text: 'see you at 6' });
+await alice.mail.sendGroup(av.hosting[0].group, { type: 'edit', of: first.id, text: 'hacked' });
 av = await alice.mail.loadMail(); bv = await bob.mail.loadMail();
-assert.deepEqual(chatOf(av.hosting[0].requests[0]).at(-1), ['bringing snacks', 'attendee']);
-assert.deepEqual(chatOf(bv.requests[0]), chatOf(av.hosting[0].requests[0]));
+assert.equal(av.hosting[0].chat[0].text, 'see you at 6');
+assert.equal(bv.requests[0].chat[0].text, 'see you at 6');
+// Everyone in it holds the same key, but each message is signed: one claiming to be from Bob, signed by Alice, is dropped.
+{
+  const forged = await alice.sec.sealGroup(firstSecret, { type: 'chat', guid: bob.guid, id: 'forged-1', at: Date.now(), text: 'forged' });
+  await alice.api('/api/mail', { method: 'POST', body: { inbox: await alice.sec.inboxIdOf((await alice.sec.groupOf(firstSecret)).inbox), body: forged } });
+  bv = await bob.mail.loadMail();
+  assert.ok(!bv.requests[0].chat.some(t => t.text === 'forged'), 'a forged message is dropped');
+}
 
 // Carol asks while it's full: waitlist. Bob drops out: Carol gets the spot on Alice's next load.
 let cv = await carol.mail.loadMail();
@@ -64,9 +79,18 @@ assert.equal(cv.requests[0].status, 'waitlisted'); assert.equal(cv.requests[0].h
 await bob.mail.sendOn(bobCh, { type: 'leave' });
 av = await alice.mail.loadMail();
 assert.equal(av.hosting[0].requests.find(r => r.id === carolReq.id).status, 'accepted', 'promoted off the waitlist');
+// Bob had the group's secret and isn't in it any more, so Alice's browser makes a new one, for Carol only.
+av = await alice.mail.loadMail();
+assert.notEqual(av.hosting[0].group.secret, firstSecret, 'a new secret');
 cv = await carol.mail.loadMail();
 assert.equal(cv.requests[0].status, 'accepted');
 assert.equal(cv.requests[0].timeline[0].event, 'promoted');
+assert.equal(cv.requests[0].group.secret, av.hosting[0].group.secret);
+await alice.mail.sendGroup(av.hosting[0].group, { type: 'chat', text: 'welcome, Carol' });
+cv = await carol.mail.loadMail(); bv = await bob.mail.loadMail(); av = await alice.mail.loadMail();
+assert.deepEqual(chatOf(cv.requests[0]), [['welcome, Carol', 'alice']], "Carol reads what's said after she joined");
+assert.deepEqual(chatOf(bv.requests[0]), [['see you at 6', 'bob'], ['great', 'alice']], 'Bob keeps what was said while he was in, and nothing after');
+assert.deepEqual(chatOf(av.hosting[0]).map(c => c[0]), ['see you at 6', 'great', 'welcome, Carol'], 'Alice reads it all');
 
 // Alice changes the time: Carol is asked to re-confirm, and says yes. Bob (withdrawn) isn't asked.
 const edit = await alice.mail.savePost({ kind: 'private', pid, fields: { ...fields, when_text: '2030-01-06T06:00' }, audience, guids: [bob.guid, carol.guid] });

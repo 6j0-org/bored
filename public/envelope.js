@@ -119,7 +119,7 @@ export async function openSealed(body, inboxId, me) {
 // the person asking to join) reads `openerInbox`, the recipient (e.g. the host) reads `recipientInbox`.
 // All three come from the channel secret with HKDF, so neither side has to send or store anything else.
 const channelCache = new Map();
-export const clearChannelCache = () => channelCache.clear();
+export const clearChannelCache = () => { channelCache.clear(); groupCache.clear(); };
 export async function channelOf(secret) {
   if (channelCache.has(secret)) return channelCache.get(secret);
   const base = await subtle.importKey('raw', b64u.dec(secret), 'HKDF', false, ['deriveKey', 'deriveBits']);
@@ -141,3 +141,39 @@ export async function openChannel(secret, body) {
 
 // What a hello signs: the GUID it claims and the channel, so it can't be replayed on another channel.
 export const helloText = async (secret, guid) => `${guid}\n${b64u.enc(await subtle.digest('SHA-256', te.encode(secret)))}`;
+
+// ---------- group chats ----------
+// A plan's group chat (see "Group chats" in public/posts.js) has its own secret, which the host makes and sends to
+// everyone in the plan over their channels. From it come the group's AES key and its one inbox, which everyone in the
+// group reads and writes. Each message is signed by its sender, since everyone holds the same key: { m, sig }, where
+// m is the message JSON as text and sig signs it, with a hash of the group secret so it can't be replayed elsewhere.
+const groupCache = new Map();
+export async function groupOf(secret) {
+  if (groupCache.has(secret)) return groupCache.get(secret);
+  const base = await subtle.importKey('raw', b64u.dec(secret), 'HKDF', false, ['deriveKey', 'deriveBits']);
+  const g = {
+    key: await subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: te.encode('bored-v1 group key') },
+      base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']),
+    inbox: b64u.enc(await subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: te.encode('bored-v1 group inbox') }, base, 256)),
+  };
+  if (groupCache.size > 1000) groupCache.clear();
+  groupCache.set(secret, g);
+  return g;
+}
+export const newGroupSecret = () => b64u.enc(globalThis.crypto.getRandomValues(new Uint8Array(32)));
+const groupText = async (secret, m) => `${b64u.enc(await subtle.digest('SHA-256', te.encode(secret)))}\n${m}`;
+// Seal a group message, signed with signKey. msg must carry the sender's guid.
+export async function sealGroup(secret, signKey, msg) {
+  const m = JSON.stringify(msg);
+  return seal((await groupOf(secret)).key, JSON.stringify({ m, sig: await sign(signKey, 'group', await groupText(secret, m)) }));
+}
+// Open a group message: { msg, check(signerJwk) }, or null if it doesn't open. check says whether the signature is
+// from that signing key (the caller looks up the keys for msg.guid).
+export async function openGroup(secret, body) {
+  try {
+    const { m, sig } = JSON.parse(await openText((await groupOf(secret)).key, body));
+    const msg = JSON.parse(m);
+    if (!msg || typeof msg !== 'object' || typeof msg.guid !== 'string' || typeof msg.id !== 'string') return null;
+    return { msg, check: async (signer) => verify(signer, 'group', await groupText(secret, m), sig) };
+  } catch { return null; }
+}

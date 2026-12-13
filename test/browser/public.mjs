@@ -54,14 +54,15 @@ r.strangerPlans = (await B.text()).slice(0, 300);
 r.overlay = await A.ev(`document.querySelector('.overlay').innerText.replace(/\\s+/g, ' ')`);
 await A.ev(`document.getElementById('mKeep').click()`);
 
-// Matching doesn't connect them: the stranger's chat offers an invitation, which needs both nicknames, and it shows
-// up in the host's Confirm tab.
-await B.ev(`[...document.querySelectorAll('.plan-card[data-id^="m:"]')].find(c => c.innerText.includes('${TITLE}')).querySelector('h2').click()`);
-await B.until(`document.getElementById('connectChat')`, 20000);
+// Matching doesn't connect them: in the plan's group chat, the host's picture offers an invitation, which only asks
+// what to introduce themselves as, and it shows up in the host's Confirm tab.
+await B.ev(`[...document.querySelectorAll('.plan-card[data-id^="p:"]')].find(c => c.innerText.includes('${TITLE}')).querySelector('h2').click()`);
+await B.until(`document.querySelector('.plan-people [data-invite-guid]')`, 20000);
 r.connectNote = await B.ev(`document.querySelector('.connect-note').innerText.replace(/\\s+/g, ' ')`);
-await B.ev(`document.getElementById('connectChat').click()`);
-await B.until(`document.querySelector('.sheet input[name=their]')`);
-await B.ev(`(() => { const f = document.querySelector('.sheet form'); f.their.value = 'Kite host'; f.name.value = 'Kite fan'; f.requestSubmit(); })()`);
+await B.ev(`document.querySelector('.plan-people [data-invite-guid]').click()`);
+await B.until(`document.querySelector('.sheet input[name=name]')`);
+r.connectSheet = await B.ev(`document.querySelector('.sheet').innerText.replace(/\\s+/g, ' ')`);
+await B.ev(`(() => { const f = document.querySelector('.sheet form'); f.name.value = 'Kite fan'; f.requestSubmit(); })()`);
 await B.until(`document.getElementById('toast').textContent.includes('Invitation sent')`);
 await A.tab('discover'); await A.tab('confirm');
 await A.until(`document.getElementById('view').innerText.includes('Kite fan')`, 25000);
@@ -74,12 +75,15 @@ assert.match(r.hostRow, /Public · 0\/3 matched/);
 assert.equal(r.editLock[0], true, 'a public post stays public');
 assert.match(r.strangerCard, new RegExp(TITLE));
 assert.match(r.asked, /^Asked to join/);
-assert.match(r.request, /Someone you don't know yet/);
+assert.match(r.request, /Someone you don't know yet\./);
+assert.doesNotMatch(r.request, /once you say yes/, "doesn't promise to say who it is");
+assert.match(r.connectSheet, /^Connect .*is inviting you to connect\./, 'the Connect dialog');
+assert.doesNotMatch(r.connectSheet, /nickname for them/i, "doesn't ask to name a stranger");
 assert.match(r.request, /“I can bring a spare kite\.”/, "the host sees the stranger's note");
 assert.equal(r.stars, '★★★★☆ 4 of 5: Very interested. Only the host sees it.', 'tapping a star picks up to it');
 assert.match(r.request, /★★★★☆ Very interested/, 'and how interested they are');
 assert.match(r.strangerPlans, new RegExp(`${TITLE}[\\s\\S]*Hosted by`));
-assert.match(r.overlay, /teaming up[\s\S]*Invite them to connect from the chat/, "the match screen doesn't say they're contacts");
-assert.match(r.connectNote, /not connected/);
+assert.match(r.overlay, /teaming up[\s\S]*(Tap|Tap or click|Click) their picture in the chat to invite them to connect/, "the match screen doesn't say they're contacts");
+assert.match(r.connectNote, /picture to invite them to connect/);
 A.close(); B.close();
 finish('browser public');

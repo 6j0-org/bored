@@ -41,18 +41,28 @@
 //   unjoin     attendee: pending or waitlisted                         → cancelled (take back the request)
 //   answer     host: { status: accepted | waitlisted | declined }
 //              from pending: any of the three; from waitlisted: accepted (a spot opened) or declined
-//   undo       host: declined, waitlisted, or accepted with no chat yet → pending
+//   undo       host: declined, waitlisted, or accepted                 → pending
 //   hello      either: accepted or attended, once per side, { guid, chat, sign, inbox } (checked by the loader)
 //   update     host: { v }, the post changed                           → accepted people must re-confirm
 //   reconfirm  attendee: accepted and asked to, { yes }                → still in, or withdrawn
 //   leave      attendee: accepted                                      → withdrawn
 //   happened   host: accepted                                          → attended
 //   cancel     host: pending, waitlisted, or accepted                  → called-off (the host cancelled the plan)
-//   chat       either: accepted or attended, { text }
-//   edit       either: accepted or attended, { of, text }: of is the n of one of the sender's own chat messages,
-//              whose text it replaces (the timeline keeps when, as `edited`)
-//   delete     either: accepted or attended, { of }: deletes one of the sender's own chat messages for both sides (the
-//              timeline keeps the line, with no text, and when, as `deleted`); a deleted message can't be edited
+//   group      host: accepted or attended, { secret, members }: the plan's group chat (below), and who's in it
+//
+// Group chats: everyone in a plan (the host, and everyone accepted or there) chats in one group. The host's browser
+// makes the group's secret and sends it to each of them in a `group` message on their channel, with members:
+// [{ guid, chat, sign, inbox }] for everyone in it it knows, from their hellos (checked against their keys). Members
+// check each other's messages with those keys (a contact's saved keys come first), so nobody has to ask the server
+// for them, which would tell it who's in a plan together. It sends it again when someone new joins (the same secret, new
+// members), and when anyone who had it isn't in the plan any more, it makes a new secret and sends that only to the
+// people still in it, so they can't read what's said after (planGroup). A channel's newest `group` is the one to write
+// to; earlier secrets still open what was said with them. The group's messages are in its own inbox, signed by
+// their sender (public/envelope.js), and the mail loader checks the signatures before replayGroup sees them:
+//   chat       { guid, id, at, text }
+//   edit       { guid, id, at, of, text }: of is the id of one of the sender's own chat messages, whose text it replaces
+//   delete     { guid, id, at, of }: deletes one of the sender's own chat messages for everyone (the line stays, with
+//              no text); a deleted message can't be edited
 
 import { parseWhen, occurrenceOver, nextOccurrence } from './when.js';
 
@@ -69,9 +79,13 @@ export const guestsFor = (st, post) => (st?.guests || []).slice(0, Math.max(0, N
 
 const SENDER = {
   join: 'attendee', guests: 'attendee', unjoin: 'attendee', reconfirm: 'attendee', leave: 'attendee',
-  answer: 'host', undo: 'host', update: 'host', happened: 'host', cancel: 'host',
-  hello: 'both', chat: 'both', edit: 'both', delete: 'both',
+  answer: 'host', undo: 'host', update: 'host', happened: 'host', cancel: 'host', group: 'host',
+  hello: 'both',
+  // Chat used to be on channels, before group chats. Old chat messages still count toward each side's n, so nothing
+  // after them looks like it follows a gap, but they change nothing (apply ignores them).
+  chat: 'both', edit: 'both', delete: 'both',
 };
+const SECRET_RE = /^[A-Za-z0-9_-]{43}$/;
 
 const sameKey = (a, b) => Boolean(a && b && a.x === b.x && a.y === b.y);
 const isPost = (p) => p && typeof p.pid === 'string' && p.pid && Number.isInteger(p.v) && p.v > 0 && POST_STATUSES.includes(p.status);
@@ -112,7 +126,7 @@ export function replayChannel(messages) {
     pid: join.pid, note: String(join.note || '').slice(0, MAX_NOTE), status: 'pending', reconfirm: false,
     interest: Number.isInteger(join.interest) && join.interest >= 0 && join.interest <= 5 ? join.interest : null,
     guests: cleanGuests(join.guests),
-    hello: { host: null, attendee: null }, timeline: [], chatted: false, gap, counts,
+    hello: { host: null, attendee: null }, timeline: [], group: null, groups: [], gap, counts,
     joinedAt: Number(join.at) || 0, updatedAt: Number(join.at) || 0,
   };
   for (const m of ordered.slice(1)) {
@@ -141,7 +155,7 @@ function apply(st, m) {
       if (s === 'waitlisted' && m.status === 'accepted') line('promoted');
       st.status = m.status; st.reconfirm = false; return true;
     case 'undo':
-      if (!['declined', 'waitlisted', 'accepted'].includes(s) || (s === 'accepted' && st.chatted)) return false;
+      if (!['declined', 'waitlisted', 'accepted'].includes(s)) return false;
       st.status = 'pending'; st.reconfirm = false; return true;
     case 'hello': {
       if (s !== 'accepted' && s !== 'attended') return false;
@@ -167,23 +181,63 @@ function apply(st, m) {
     case 'cancel':
       if (!['pending', 'waitlisted', 'accepted'].includes(s)) return false;
       st.status = 'called-off'; st.reconfirm = false; line('cancelled'); return true;
-    case 'chat':
-      if ((s !== 'accepted' && s !== 'attended') || typeof m.text !== 'string' || !m.text.trim()) return false;
-      st.chatted = true; line('chat', { text: m.text.slice(0, MAX_CHAT), n: m.n }); return true;
-    case 'edit': {
-      if ((s !== 'accepted' && s !== 'attended') || typeof m.text !== 'string' || !m.text.trim()) return false;
-      const t = st.timeline.find(x => x.event === 'chat' && x.role === m.role && x.n === m.of);
-      if (!t || t.deleted) return false;
-      t.text = m.text.slice(0, MAX_CHAT); t.edited = Number(m.at) || 0; return true;
-    }
-    case 'delete': {
-      if (s !== 'accepted' && s !== 'attended') return false;
-      const t = st.timeline.find(x => x.event === 'chat' && x.role === m.role && x.n === m.of);
-      if (!t || t.deleted) return false;
-      t.text = ''; delete t.edited; t.deleted = Number(m.at) || 1; return true;
+    case 'group': {
+      if ((s !== 'accepted' && s !== 'attended') || typeof m.secret !== 'string' || !SECRET_RE.test(m.secret)) return false;
+      st.group = { secret: m.secret, members: cleanMembers(m.members) };
+      st.groups = [...st.groups.filter(g => g.secret !== m.secret), st.group];
+      return true;
     }
   }
   return false;
+}
+
+// ---------- group chats ----------
+
+// A group's members: [{ guid, chat, sign, inbox }], one per GUID, in GUID order.
+const isKey = (k) => Boolean(k && typeof k.x === 'string' && typeof k.y === 'string');
+const jwk = (k) => ({ kty: 'EC', crv: 'P-256', x: k.x, y: k.y });
+export const cleanMembers = (list) => [...new Map((Array.isArray(list) ? list : [])
+  .filter(p => p && typeof p.guid === 'string' && isKey(p.chat) && isKey(p.sign))
+  .map(p => [p.guid, { guid: p.guid, chat: jwk(p.chat), sign: jwk(p.sign), inbox: typeof p.inbox === 'string' ? p.inbox : null }]))
+  .values()].sort((a, b) => a.guid.localeCompare(b.guid));
+const sameMembers = (a = [], b = []) => JSON.stringify(a) === JSON.stringify(b);
+
+// A plan's group chat: the messages sent with any of its secrets (groupMail: { secret: [message] }, signatures already
+// checked), oldest first, with edits and deletions applied. Each line: { id, guid, at, text, edited?, deleted? }.
+export function replayGroup(secrets, groupMail = {}) {
+  const all = [...new Map(secrets.flatMap(s => groupMail[s] || []).map(m => [m.id, m])).values()]
+    .filter(m => m && typeof m.guid === 'string' && typeof m.id === 'string')
+    .sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0) || a.id.localeCompare(b.id));
+  const lines = [], byId = new Map();
+  for (const m of all) {
+    if (m.type !== 'chat' || typeof m.text !== 'string' || !m.text.trim()) continue;
+    const line = { id: m.id, guid: m.guid, at: Number(m.at) || 0, text: m.text.slice(0, MAX_CHAT) };
+    lines.push(line); byId.set(m.id, line);
+  }
+  // Edits and deletions after, so one that arrives with a clock behind the message's still applies.
+  for (const m of all) {
+    const t = (m.type === 'edit' || m.type === 'delete') && byId.get(m.of);
+    if (!t || t.guid !== m.guid || t.deleted) continue;
+    if (m.type === 'edit' && typeof m.text === 'string' && m.text.trim()) { t.text = m.text.slice(0, MAX_CHAT); t.edited = Number(m.at) || 0; }
+    else if (m.type === 'delete') { t.text = ''; delete t.edited; t.deleted = Number(m.at) || 1; }
+  }
+  return lines;
+}
+
+// What the host's browser should send for one post's group chat, if anything: null, or { rekey, members, chs }.
+// In it: the host and everyone accepted or there. members: their keys, as far as known (host: mine, { guid, chat,
+// sign, inbox }; everyone else's from their hello). rekey: make a new secret,
+// since someone who had the current one isn't in it any more (or there's none yet). chs: the channels to send the
+// group to: all of them for a new secret, otherwise the ones whose newest group isn't the current one with these
+// members. current: the host's newest { secret, members }, from the vault.
+export function planGroup(reqs, host, current) {
+  const inIt = reqs.filter(r => r.status === 'accepted' || r.status === 'attended');
+  if (!inIt.length) return null;
+  const members = cleanMembers([host, ...inIt.map(r => r.hello.attendee)]);
+  const leaked = current && reqs.some(r => !inIt.includes(r) && r.groups.some(g => g.secret === current.secret));
+  if (!current || leaked) return { rekey: true, members, chs: inIt.map(r => r.id) };
+  const chs = inIt.filter(r => r.group?.secret !== current.secret || !sameMembers(r.group.members, members)).map(r => r.id);
+  return chs.length || !sameMembers(cleanMembers(current.members), members) ? { rekey: false, members, chs } : null;
 }
 
 // The next message for my side of a channel: fills in n, seen, id, and at.
@@ -200,7 +254,7 @@ export function nextMessage(channelMessages, role, fields) {
 // ---------- everything ----------
 
 // input:
-//   me:       { sign } my signing public key (JWK), to tell which posts are mine
+//   me:       { sign, guid, chat, inbox } my keys: the signing key tells which posts are mine; all of them, for group chats
 //   posts:    [{ post, signer, shared?: true, host?: guid } | { unshare: { pid, v }, signer }], every version
 //   hostGuests: { pid: n } for my posts: people I added myself, who aren't on Bored (placeholders, kept in my vault)
 //             seen, signatures already checked (public posts, shares and unshares from my inbox, and my own from the
@@ -209,6 +263,8 @@ export function nextMessage(channelMessages, role, fields) {
 //             requests first come, first served (when the join arrived)
 //   passed:   pids I swiped no on
 //   deleted:  pids I passed on and then deleted from the discard pile (still passed, so they stay out of the deck)
+//   groups:   { pid: [{ secret, members }] } for my posts: the group chat secrets I've made, oldest first (in my vault)
+//   groupMail: { secret: [message] }: group chat messages, signatures already checked (see "Group chats" above)
 //   now:      this device's wall-clock time ("YYYY-MM-DDTHH:MM", wallNow in public/when.js), to tell which posts'
 //             dates are over (see occurrenceOver): the host's browser rolls series on and ends one-time posts, and
 //             nobody's deck or discard pile shows them. Without it, nothing counts as over
@@ -222,10 +278,13 @@ export function nextMessage(channelMessages, role, fields) {
 //   swiped:   the discard pile: live posts (not mine, not hidden) I passed on or am waiting to hear back about, most
 //             recently swiped first: { ...post, swipe: 'in' | 'pass', ch (my request's channel, for 'in'), request
 //             status }. Matched, declined, and other answered requests aren't in it: they can't be re-swiped.
-//   requests: my requests to join (I'm the attendee), newest first: channel state plus post and channel id
-//   hosting:  my posts, each with its requests ({ ...channel state, id, from }), counts, and the status it should have;
+//   requests: my requests to join (I'm the attendee), newest first: channel state plus post, channel id, and chat (the
+//             plan's group chat, replayGroup; group is the newest secret I was sent, to write with)
+//   hosting:  my posts, each with its requests ({ ...channel state, id, from }), counts, the status it should have,
+//             and its group chat (group: my newest { secret, members } for it, chat: replayGroup);
 //             from is the GUID of a contact who said who they are when they asked (the loader checks it), else null
 //   todo:     what the host's browser should send: { type: 'promote', ch }, { type: 'status', pid, status },
+//             { type: 'group', pid, rekey, members, chs } (see planGroup),
 //             { type: 'next', pid, when_text, end_text } (post a series' next date: see "Series" above), and
 //             { type: 'happened', ch } (someone still in a series date that's been followed by the next one, or in
 //             a one-time post whose date is over)
@@ -233,7 +292,7 @@ export function nextMessage(channelMessages, role, fields) {
 //   together: { guid: times we've done something together } (attended, either side)
 //   stats:    { hosted: my posts that happened with someone, attended: posts I went to, helped: different hosts of
 //             posts tagged "help" I went to }
-export function derive({ me, posts = [], channels = [], passed = [], passedAt = {}, deleted = [], hostGuests = {}, now = null }) {
+export function derive({ me, posts = [], channels = [], passed = [], passedAt = {}, deleted = [], hostGuests = {}, groups = {}, groupMail = {}, now = null }) {
   // Posts: per pid, the first signer seen owns it (mine always wins), and the newest version counts.
   const owner = new Map(), latest = new Map(), unshared = new Map();
   for (const e of posts) {
@@ -264,7 +323,8 @@ export function derive({ me, posts = [], channels = [], passed = [], passedAt = 
     if (st.status !== 'cancelled') asked.add(st.pid);
     const post = latest.get(st.pid) || null;
     if (st.status === 'attended') count(st.hello.host?.guid);
-    return { ...st, guests: guestsFor(st, post), id: c.id, post, closed: !post || !LIVE.includes(post.status) };
+    return { ...st, guests: guestsFor(st, post), id: c.id, post, closed: !post || !LIVE.includes(post.status),
+      chat: replayGroup(st.groups.map(g => g.secret), groupMail) };
   }).sort((a, b) => b.updatedAt - a.updatedAt);
 
   // Posts I host, with their requests. followed: my posts that a series' next date has been posted after.
@@ -304,8 +364,12 @@ export function derive({ me, posts = [], channels = [], passed = [], passedAt = 
       const next = nextOccurrence(post.when_text, post.end_text, now);
       if (next) todo.push({ type: 'next', pid: post.pid, ...next });
     }
+    // The group chat: what to send for it, and what's been said in it with any secret I've made for this post.
+    const mineGroups = groups[post.pid] || [], current = mineGroups[mineGroups.length - 1] || null;
+    const g = me?.guid ? planGroup(reqs, me, current) : null;
+    if (g) todo.push({ type: 'group', pid: post.pid, ...g });
     return {
-      post, requests: reqs, status,
+      post, requests: reqs, status, group: current, chat: replayGroup(mineGroups.map(x => x.secret), groupMail),
       counts: { pending: n('pending'), accepted, attended, waitlisted: n('waitlisted'), reconfirm: reqs.filter(r => r.reconfirm).length,
         // people: everyone in, guests and the host's placeholders included; hostGuests: those placeholders
         people: inPeople + therePeople + added, hostGuests: added },

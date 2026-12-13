@@ -3,7 +3,7 @@
 A local event board that works like a dating app.
 Host an event. Users swipe through posts in **Discover**, and **right = "I'm in"**.
 In **Confirm**, the host swipes through the requests to join (anonymous, unless they're from one of the host's contacts), and **right = "Let's do it"**. When both sides say yes, it's on:
-it shows up in **Plans**, where you chat and sort out details. Afterwards the host marks it as done.
+it shows up in **Plans**, where everyone in the plan chats together and sorts out details. Afterwards the host marks it as done.
 
 Accounts are anonymous: a random GUID. You sign in with a 6j0 ID (see [Sign-in](#sign-in)), and Bored
 itself never asks for a name, email, or password. Bored is only used signed in: anyone who isn't is sent to the
@@ -38,8 +38,8 @@ CI runs them on every push and merge request, before building the image.
 ### Demo mode
 
 `DEMO=1 npm start` runs a throwaway demo with no sign-in. Each browser automatically gets its own account,
-already filled in: demo posts in **Discover**, two requests to join a hike in **Confirm**, two plans with chats in
-**Plans**, and two past events in **Profile**. Demo hosts say yes as soon as you swipe right on their posts. "Start
+already filled in: demo posts in **Discover**, two requests to join a hike in **Confirm**, two plans in **Plans**
+(one with a group chat already going), and two past events in **Profile**. Demo hosts say yes as soon as you swipe right on their posts. "Start
 over" in Profile gives a fresh account.
 
 The demo accounts have real keys, kept only in the server's memory, and a small bot in `demo.js` reads and answers
@@ -173,7 +173,7 @@ vault, so it shows once per account. "Show the tutorial" in Profile's settings t
 | Post an event (title, details, up to 5 tags, where (map pin), when (date, time, optional repeat, with quick picks like "In an hour" and ends like "2 hours" or "Sunset"), cost and currency, max attendees or no limit, how many guests each person can bring, public or shared with chosen contacts/groups). A post idea fills in the form. The button says who'll see it ("Post it to 3 people"); a private post needs at least one person, and a public one asks first | Host | **Post** |
 | Swipe right on events you're in for (search, and filter by date, distance, tags, and free/paid), then rate how interested you are (0 to 5 stars), add a note for the host, and say who you're bringing if the post allows guests, all optional; scroll down to the discard pile to change a swipe | Attendee | **Discover** |
 | Swipe right on the people who want to join (anonymous, except your contacts) | Host | **Confirm** |
-| Match → you learn who each other are and chat to sort out details (matching doesn't make you contacts) | Both | **Plans** |
+| Match → everyone in the plan learns who each other are and chats in one group to sort out details (matching doesn't make you contacts) | Both | **Plans** |
 | "Mark as done" to close it out | Host | Plan chat |
 | "Cancel plan" to call it off: everyone who asked to join or is in is told, and the post is removed (so is Remove in Posts) | Host | Plan chat |
 
@@ -187,9 +187,10 @@ cards stay gone from it, so the decks have no undo button. Under the Discover de
 waiting to hear back about, newest first, labelled "I'm in" or "Pass". Swipe one again (or use its button) to change
 your mind: a pass becomes a request to join, and a request the host hasn't answered yet is taken back. **Delete** (in the card's "⋯" menu) clears
 a card out of the pile for good (it stays out of the deck too; deleting a request you're waiting on takes it back first). **Confirm** has
-a discard pile too: requests to join you said no to, waitlisted, or said yes to (until you've chatted), and connection
-requests and invitations you said no to. Swipe one again to change your answer. **Plans** shows the full card for each
-match; click one to open its chat, which is also where a match is changed once you've chatted. Cards can only be deleted
+a discard pile too: requests to join you said no to, waitlisted, or said yes to, and connection requests and
+invitations you said no to. Swipe one again to change your answer (taking back a yes takes them out of the plan's
+chat). **Plans** shows one full card per plan, with a few faces of who's in it; click one to open its group chat,
+where the host marks it as done or cancels it, and each attendee can drop out. Cards can only be deleted
 from a discard pile, from Past in **Plans**, and from your own posts in **Posts** (Remove for a post that's still
 on, which tells everyone; Delete for one that's done). A plan that's still on has no Delete: say "Can't make it"
 first, which moves it to Past. Deleting a past plan or post only hides it from you, on all your devices.
@@ -258,7 +259,7 @@ only change what that person sees. Everything is on by default.
   deleting the ID deletes everything it has in every 6j0.org app and links to the ID server's "Delete your
   ID" (`ID_ORIGIN/#delete`), and the endpoint refuses. Once the ID is deleted, the ID server POSTs
   a signed deletion notice to `/api/id/deleted` (`verifyDeletionToken` in `idtoken.js`), and the account is erased
-  the same way, except for its side of each chat (the server doesn't know those inboxes without the browser) and
+  the same way, except for its side of each channel (the server doesn't know those inboxes without the browser) and
   without cancelling its posts first, so Profile asks people to remove them before they go.
 - **Deleting a contact** removes them from your contacts (and any invitation connection on the server), and stops
   sharing private posts with them. Neither blocking nor deleting tells the other person.
@@ -281,15 +282,20 @@ of. Everything else happens in the browser: filtering Discover, who's in, the wa
     key hides the sender. When the sender should be known (sharing a private post), they sign the message and the
     recipient's key inside the envelope.
   - *Channel:* every envelope also gives both sides a shared secret (HPKE's secret export). A request to join opens
-    one; every later message about it (the answer, the waitlist, re-confirming, "it happened", and chat) is AES-GCM
+    one; every later message about it (the answer, the waitlist, re-confirming, and "it happened") is AES-GCM
     under a key from that secret, to two inboxes worked out from it, so the server can't link them to anyone.
+  - *Group chat:* each plan has one. The host's browser makes its secret and sends it to everyone in the plan over
+    their channels, with each member's public keys (from their checked `hello`s). Messages are AES-GCM under a key
+    from that secret, in one inbox worked out from it, and each is signed by its sender. When someone who had the
+    secret leaves the plan, the host's browser makes a new one for the people still in it.
   - *Signed record:* public posts, signed with ECDSA P-256. The server checks the signature before storing one, and
     every browser checks it again.
 - **Requests to join are anonymous, except to contacts.** A stranger's request carries no sender: the host sees the
   note, not who sent it. When the host is one of your contacts, the request says who it's from (signed), and the host
   sees the nickname they gave you, but only if you're in their contacts too, with matching keys; otherwise it shows as
-  anonymous. When the host says yes, both browsers send a signed `hello` with their GUID and keys over the channel, and
-  each adds the other to its contacts.
+  anonymous. When the host says yes, both browsers send a signed `hello` with their GUID and keys over the channel, so
+  each knows who the other is; the host's browser then shares everyone's keys in the plan's group chat. Matching
+  doesn't make anyone contacts: that takes an invitation both accept.
 - **What the server sees:**
   - Public posts: readable, as they must be, and signed, so it can't forge or change them. It can still take one down.
   - Mail: which inbox each message went to, when, and how big it was. Main inboxes belong to known accounts; channel
@@ -317,10 +323,11 @@ of. Everything else happens in the browser: filtering Discover, who's in, the wa
 - **Invitations to connect** are links (`/#invite=<token>`). The token stays in the URL fragment, so it isn't sent
   in requests or logged; the server stores only its SHA-256, and the owner's encrypted vault keeps the link to share
   again. Someone not signed in who opens one signs in first; the app keeps the link through that and asks to connect
-  after. Connecting is the only way two people become contacts: both say yes, and each picks a nickname for the
-  other (the server records the pair in `connections`). Matching on a post doesn't connect anyone. Clicking the
-  avatar of a post's host you aren't connected with, or "Invite them to connect" in a plan's chat, sends them an
-  invitation directly instead, with your nickname for them and the name you suggest for yourself: it's mailed to
+  after. Connecting is the only way two people become contacts: both say yes, each introduces themselves with a
+  name, and each can change the nickname they keep for the other (the server records the pair in `connections`).
+  Matching on a post doesn't connect anyone. Clicking the avatar of someone you aren't connected with (a post's
+  host, or the other person in a plan), or "Invite them to connect" in a plan's chat, sends them an invitation
+  directly instead, with the name you introduce yourself with: it's mailed to
   their main inbox (from the post, or from their hello), sealed with no sender, and shows in their Confirm tab. When they say yes, the inviter's
   browser confirms it on its own (sending it already said yes) and deletes the invitation. Clicking a contact's avatar
   edits the nickname and tags you keep for them. The name you set in **Profile** is what invitations offer as what new
@@ -347,13 +354,14 @@ of. Everything else happens in the browser: filtering Discover, who's in, the wa
 - **Two devices sending on the same request at the same instant** can lose one of the two messages.
 - **Spam:** anyone can send a request to a public post's host. Rate limits on the server, plus the browser ignoring
   anything the rules don't allow, are the only defense. Blocking can't catch a stranger's request, which is anonymous.
-- **Deleting an account leaves traces with other people.** Their side of each chat stays, and so does mail already
+- **Deleting an account leaves traces with other people.** Their messages in group chats stay (a group's inbox is
+  shared, so it isn't erased), their side of each channel stays, and so does mail already
   in their inboxes (shares of your private posts, marked cancelled, and your requests to join their posts). A plan
-  with someone who deleted their account still shows as on for the other person, with only their own messages. Mail
+  with someone who deleted their account still shows as on for everyone else in it. Mail
   sent to a deleted account's inbox afterwards is stored like any other, sealed to a key nobody has. And since the
   server can't tell which side of a channel is whose, someone deleting their account could erase the other side of
-  their own chats too.
-- **Deleting a 6j0 ID leaves more behind**: its side of each chat (ciphertext only the other person can
+  their own channels too.
+- **Deleting a 6j0 ID leaves more behind**: its side of each channel (ciphertext only the other person can
   read, no longer tied to any account), and its private posts, still showing as on for the people they were shared
   with, unless they were removed first. If Bored is down for 30 days straight, the ID server gives up and
   logs the ID so it can be erased by hand.

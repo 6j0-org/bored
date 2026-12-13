@@ -15,17 +15,17 @@ await v.mail.loadMail(); view = await v.mail.loadMail();
 
 const hosted = (title) => view.hosting.find(h => h.post.title === title);
 const asked = (title) => view.requests.find(r => r.post?.title === title);
-const chat = (st) => st.timeline.filter(t => t.event === 'chat').map(t => `${t.role}: ${t.text}`);
+const chat = (r) => r.chat.map(t => t.text);
 const hike = hosted('Sunrise hike up Cowles Mountain');
 assert.deepEqual(hike.requests.map(r => [r.status, r.note]), [['pending', 'I have a spare headlamp if anyone needs one.'], ['pending', '']]);
 const hoops = hosted('Pickup basketball');
 assert.equal(hoops.requests.length, 1); assert.equal(hoops.requests[0].status, 'accepted');
 assert.equal(hoops.requests[0].hello.attendee?.guid.endsWith('000000000004'), true, 'Sam said hello');
 assert.ok(hoops.requests[0].hello.host, 'visitor said hello');
-assert.deepEqual(chat(hoops.requests[0]), ['attendee: Hey! Is the court by the rec center or the one by the school?', 'host: Rec center. The school one has no nets right now.', 'attendee: Perfect. I will bring a ball and a pump.']);
+assert.ok(hoops.group, "the visitor's browser opened the group chat");
 const ramen = asked('Get some ramen at Chef Jun');
 assert.equal(ramen.status, 'accepted'); assert.ok(ramen.hello.host?.guid.endsWith('000000000002'));
-assert.equal(chat(ramen).length, 3);
+assert.deepEqual(chat(ramen), ['Glad you can come! I will grab a table by the window.', 'They do not take reservations, so I will get there a few minutes early.']);
 for (const t of ['Beach cleanup at Ocean Beach', 'Hang some shelves']) {
   const r = asked(t); assert.equal(r.status, 'attended', t); assert.equal(r.post.status, 'past', t);
 }
@@ -40,7 +40,7 @@ const trivia = view.deck.find(p => p.title === 'Trivia night at the Brass Tap');
 await v.mail.requestJoin(trivia);
 view = await v.mail.loadMail();
 const tr = asked('Trivia night at the Brass Tap');
-assert.equal(tr.status, 'accepted'); assert.deepEqual(chat(tr), ["host: Yay, you're in! See you there."]);
+assert.equal(tr.status, 'accepted'); assert.deepEqual(chat(tr), ["Yay, you're in! See you there."]);
 const couch = view.deck.find(p => p.title === 'Help me move a couch up two flights');
 await v.mail.requestJoin(couch);
 view = await v.mail.loadMail();

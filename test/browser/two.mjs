@@ -62,24 +62,24 @@ await B.until(`document.getElementById('view').innerText.includes('Two-browser p
 r.guestPlans = (await B.text()).slice(0, 400);
 // The guest's card for it has no Edit (the guest may host other plans, like the demo's seeded ones, which do).
 assert.equal(await B.ev(`[...document.querySelectorAll('.plan-card')].find(c => c.innerText.includes('Two-browser picnic'))?.querySelector('[data-edit-plan]') === null`), true, 'only the host gets Edit');
-await B.ev(`document.querySelector('.plan-card[data-id^="m:"] h2').click()`); await wait(2000);
+await B.ev(`[...document.querySelectorAll('.plan-card')].find(c => c.innerText.includes('Two-browser picnic')).querySelector('h2').click()`); await wait(2000);
 await B.ev(`document.getElementById('chatBody').value = 'hi from the guest'; document.getElementById('composer').requestSubmit()`); await wait(2000);
 // The browser's Back goes from the chat to the Plans list (not off the site), and Forward opens the chat again.
 await B.ev(`history.back()`);
-await B.until(`!document.getElementById('msgs') && document.querySelector('.plan-card[data-id^="m:"]')`);
+await B.until(`!document.getElementById('msgs') && document.querySelector('.plan-card[data-id^="p:"]')`);
 assert.equal(await B.ev(`document.querySelector('nav.tabs button.active')?.dataset.tab`), 'plans');
 await B.ev(`history.forward()`);
 await B.until(`document.getElementById('msgs')?.innerText.includes('hi from the guest')`);
 // Back again goes from Plans to the tab before it (Discover).
-await B.ev(`history.back()`); await B.until(`document.querySelector('.plan-card[data-id^="m:"]')`);
+await B.ev(`history.back()`); await B.until(`document.querySelector('.plan-card[data-id^="p:"]')`);
 await B.ev(`history.back()`); await B.until(`document.querySelector('nav.tabs button.active')?.dataset.tab === 'discover'`);
 // The chat's own back arrow goes to the list too, and then the browser's Back goes to Discover, not the chat.
 await B.tab('plans');
-await B.ev(`document.querySelector('.plan-card[data-id^="m:"] h2').click()`); await B.until(`document.getElementById('msgs')`);
+await B.ev(`[...document.querySelectorAll('.plan-card')].find(c => c.innerText.includes('Two-browser picnic')).querySelector('h2').click()`); await B.until(`document.getElementById('msgs')`);
 await B.ev(`document.querySelector('.back').click()`); await B.until(`!document.getElementById('msgs') && document.querySelector('.plan-card')`);
 await B.ev(`history.back()`); await B.until(`document.querySelector('nav.tabs button.active')?.dataset.tab === 'discover'`);
 await B.tab('plans');
-await B.ev(`document.querySelector('.plan-card[data-id^="m:"] h2').click()`); await B.until(`document.getElementById('msgs')`);
+await B.ev(`[...document.querySelectorAll('.plan-card')].find(c => c.innerText.includes('Two-browser picnic')).querySelector('h2').click()`); await B.until(`document.getElementById('msgs')`);
 
 // Host's open chat picks it up within a poll or two, now with the guest's name (from their hello).
 await A.until(`document.getElementById('msgs')?.innerText.includes('hi from the guest')`, 20000);
@@ -168,8 +168,8 @@ assert.equal(r.badge, '1');
 assert.match(r.request, /Guesty One of your contacts/, 'a contact who asks is named');
 assert.match(r.overlay, /^It's on! You and Guesty/);
 assert.match(r.guestPlans, /Two-browser picnic[\s\S]*Hosted by Hosty/);
-assert.match(r.hostPlans, /Two-browser picnic[\s\S]*Guesty is going see you there/, 'the newest message');
-assert.match(r.guestChat, /hi from the guest, edited edited hi back/);
+assert.match(r.hostPlans, /Two-browser picnic[\s\S]*2 going, counting you Guesty: see you there/, 'the newest message');
+assert.match(r.guestChat, /hi from the guest, edited edited Hosty hi back/);
 assert.match(r.hostPostAfterLeave, /^LOOKING .*0\/1 matched/, 'the post opens up again when the guest leaves');
 A.close(); B.close();
 finish('browser two');

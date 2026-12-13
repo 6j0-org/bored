@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { derive, replayChannel, orderChannel, nextMessage, MAX_GUESTS_LIMIT, MAX_GUEST_NAME } from '../../public/posts.js';
+import { derive, replayChannel, orderChannel, nextMessage, replayGroup, planGroup, MAX_GUESTS_LIMIT, MAX_GUEST_NAME } from '../../public/posts.js';
 
 const HOST = { x: 'hx', y: 'hy' }, GUEST = { x: 'gx', y: 'gy' }, OTHER = { x: 'ox', y: 'oy' };
 const post = (pid, v, extra = {}) => ({ pid, v, kind: 'public', status: 'open', title: pid, max_attendees: null, ...extra });
@@ -11,22 +11,24 @@ function channel(pid, note = '', joinExtra = {}) {
   send('attendee', { type: 'join', pid, note, ...joinExtra });
   return { msgs, send, state: () => replayChannel(msgs) };
 }
-const ID = (id) => ({ guid: id, chat: { x: id }, sign: { x: id }, inbox: id + '-inbox' });
+const KEY = (x, y = x) => ({ kty: 'EC', crv: 'P-256', x, y });
+const ID = (id) => ({ guid: id, chat: KEY(id), sign: KEY(id), inbox: id + '-inbox' });
+const SECRET = (c) => c.repeat(43);
+const guests = (n) => ({ type: 'guests', guests: Array(n).fill('') });
 
-// 1. join → accept → hello both ways → chat → happened.
+// 1. join → accept → hello both ways → happened.
 {
   const c = channel('p1', 'hi');
   assert.equal(c.state().status, 'pending');
   c.send('host', { type: 'answer', status: 'accepted' });
   c.send('host', { type: 'hello', ...ID('host-guid') });
   c.send('attendee', { type: 'hello', ...ID('guest-guid') });
-  c.send('attendee', { type: 'chat', text: 'see you' });
   c.send('host', { type: 'happened' });
   const s = c.state();
   assert.equal(s.status, 'attended');
   assert.equal(s.hello.host.guid, 'host-guid');
   assert.equal(s.hello.attendee.guid, 'guest-guid');
-  assert.deepEqual(s.timeline.map(t => t.event), ['chat', 'happened']);
+  assert.deepEqual(s.timeline.map(t => t.event), ['happened']);
   assert.equal(s.note, 'hi');
   assert.equal(s.interest, null, 'no rating given');
 }
@@ -40,7 +42,7 @@ for (const [interest, want] of [[0, 0], [4, 4], [5, 5], [6, null], [-1, null], [
 // 2. Messages that the rules don't allow are ignored.
 {
   const c = channel('p1');
-  c.send('attendee', { type: 'chat', text: 'not matched yet' });   // chat before accepted
+  c.send('attendee', { type: 'reconfirm', yes: true });            // re-confirm without being asked
   c.send('attendee', { type: 'answer', status: 'accepted' });       // wrong role (dropped before ordering)
   c.send('host', { type: 'hello', ...ID('h') });                    // hello before accepted
   c.send('host', { type: 'happened' });                             // happened before accepted
@@ -48,33 +50,33 @@ for (const [interest, want] of [[0, 0], [4, 4], [5, 5], [6, null], [-1, null], [
   assert.equal(c.state().timeline.length, 0);
   // Ignored messages still count for n, so they leave no gap, and later messages apply.
   c.send('host', { type: 'answer', status: 'accepted' });
-  c.send('attendee', { type: 'chat', text: 'after' });
+  c.send('attendee', guests(1));
   let s = c.state();
   assert.equal(s.status, 'accepted');
   assert.deepEqual(s.gap, { host: false, attendee: false });
-  assert.deepEqual(s.timeline.map(t => t.text), ['after']);
+  assert.deepEqual(s.timeline.map(t => t.count), [1]);
   // A lost message is a gap: that side's later messages wait until it turns up.
-  const lost = c.send('attendee', { type: 'chat', text: 'lost' });
-  c.send('attendee', { type: 'chat', text: 'later' });
+  const lost = c.send('attendee', guests(2));
+  c.send('attendee', guests(3));
   c.msgs.splice(c.msgs.indexOf(lost), 1);
   s = c.state();
   assert.equal(s.gap.attendee, true);
-  assert.deepEqual(s.timeline.map(t => t.text), ['after']);
+  assert.deepEqual(s.timeline.map(t => t.count), [1]);
   c.msgs.push(lost);
-  assert.deepEqual(c.state().timeline.map(t => t.text), ['after', 'lost', 'later']);
+  assert.deepEqual(c.state().timeline.map(t => t.count), [1, 2, 3]);
 }
 
 // 3. Duplicates and replays: the same message twice counts once; reflected messages change nothing.
 {
   const c = channel('p1');
   const a = c.send('host', { type: 'answer', status: 'accepted' });
-  const chat = c.send('attendee', { type: 'chat', text: 'once' });
-  c.msgs.push({ ...chat }, { ...a }); // replayed copies
-  assert.deepEqual(c.state().timeline.map(t => t.text), ['once']);
+  const once = c.send('attendee', guests(1));
+  c.msgs.push({ ...once }, { ...a }); // replayed copies
+  assert.deepEqual(c.state().timeline.map(t => t.count), [1]);
   // Two different messages with the same n: the smaller id wins, the same on every device.
-  const forged = { ...chat, id: '0', text: 'other' };
-  assert.equal(replayChannel([...c.msgs, forged]).timeline[0].text, 'other');
-  assert.equal(replayChannel([forged, ...c.msgs]).timeline[0].text, 'other');
+  const forged = { ...once, id: '0', guests: ['', ''] };
+  assert.equal(replayChannel([...c.msgs, forged]).timeline[0].count, 2);
+  assert.equal(replayChannel([forged, ...c.msgs]).timeline[0].count, 2);
 }
 
 // 4. Crossed messages: unjoin and accept sent at the same time. Host first, so the unjoin no longer applies,
@@ -91,16 +93,21 @@ for (const [interest, want] of [[0, 0], [4, 4], [5, 5], [6, null], [-1, null], [
   assert.deepEqual(orderChannel([accept2, unjoin, join]).ordered.map(m => m.id), ['j', 'u', 'a']);
 }
 
-// 5. undo: allowed until there's a chat.
+// 5. undo: from declined, waitlisted, or accepted (the host's browser then takes them out of the group chat); not
+//    after it happened.
 {
   const c = channel('p1');
   c.send('host', { type: 'answer', status: 'declined' });
   c.send('host', { type: 'undo' });
   assert.equal(c.state().status, 'pending');
   c.send('host', { type: 'answer', status: 'accepted' });
-  c.send('attendee', { type: 'chat', text: 'yay' });
+  c.send('host', { type: 'group', secret: SECRET('a'), members: [ID('host-guid')] });
   c.send('host', { type: 'undo' });
-  assert.equal(c.state().status, 'accepted', 'no undo after chatting');
+  assert.equal(c.state().status, 'pending', 'undo after the group chat opened');
+  c.send('host', { type: 'answer', status: 'accepted' });
+  c.send('host', { type: 'happened' });
+  c.send('host', { type: 'undo' });
+  assert.equal(c.state().status, 'attended', 'no undo after it happened');
 }
 
 // 6. Edit → re-confirm: yes keeps them in, no withdraws them; re-confirm without being asked is ignored.
@@ -221,45 +228,103 @@ for (const [interest, want] of [[0, 0], [4, 4], [5, 5], [6, null], [-1, null], [
     channels: [{ id: 'k', role: 'host', opened: 1, messages: c.msgs }] });
   assert.deepEqual(r.together, { 'guest-guid': 1 });
 }
-// Editing chat: only your own messages, only while matched, and later messages still count.
+// Old chat messages on a channel (from before group chats) change nothing, but still count, so what came after applies.
 {
-  const c = channel('pe');
-  c.send('attendee', { type: 'chat', text: 'too early' });            // before accepted: ignored, can't be edited
+  const c = channel('po');
   c.send('host', { type: 'answer', status: 'accepted' });
-  const mine = c.send('attendee', { type: 'chat', text: 'see you at 7' });
-  const theirs = c.send('host', { type: 'chat', text: 'great' });
-  const e = c.send('attendee', { type: 'edit', of: mine.n, text: 'see you at 8' });
-  c.send('attendee', { type: 'edit', of: theirs.n, text: 'hacked' });  // n counts per side: my n of that number isn't a chat
-  c.send('host', { type: 'edit', of: mine.n, text: 'hacked' });        // nor is the host's
-  c.send('attendee', { type: 'edit', of: 99, text: 'nothing' });
-  c.send('attendee', { type: 'edit', of: mine.n, text: '  ' });         // empty: ignored
-  c.send('attendee', { type: 'chat', text: 'after' });
-  const t = c.state().timeline.filter(x => x.event === 'chat');
-  assert.deepEqual(t.map(x => [x.role, x.text, x.edited || 0]), [['attendee', 'see you at 8', e.at], ['host', 'great', 0], ['attendee', 'after', 0]]);
-  c.send('host', { type: 'happened' });
-  const e2 = c.send('attendee', { type: 'edit', of: mine.n, text: 'see you at 9' });
-  assert.equal(c.state().timeline.find(x => x.n === mine.n && x.role === 'attendee').edited, e2.at, 'still editable after it happened');
+  c.send('attendee', { type: 'chat', text: 'from before group chats' });
+  c.send('attendee', { type: 'edit', of: 2, text: 'edited' });
+  c.send('attendee', { type: 'leave' });
+  const st = c.state();
+  assert.equal(st.status, 'withdrawn', 'the leave after them applies');
+  assert.deepEqual(st.gap, { host: false, attendee: false });
+  assert.deepEqual(st.timeline.map(t => t.event), ['left'], 'no chat lines on the channel');
 }
-// Deleting chat: only your own messages, only while matched or after; a deleted message keeps its place with no text,
-// and can't be edited.
+
+// The group chat's secret, on the channel: only from the host, only while in (accepted or there), only a proper
+// secret; the newest is the one to write with, and every one is kept to read with.
 {
-  const c = channel('pd');
+  const c = channel('pg');
+  c.send('host', { type: 'group', secret: SECRET('a'), members: [] });                // before accepted
   c.send('host', { type: 'answer', status: 'accepted' });
-  const mine = c.send('attendee', { type: 'chat', text: 'oops, wrong chat' });
-  const theirs = c.send('host', { type: 'chat', text: 'great' });
-  c.send('host', { type: 'delete', of: 1 });           // the host's n 1 is the answer, not a chat
-  c.send('attendee', { type: 'delete', of: 1 });       // my n 1 is the join, not a chat
-  c.send('attendee', { type: 'delete', of: 99 });
-  c.send('attendee', { type: 'edit', of: mine.n, text: 'edited first' });
-  const d = c.send('attendee', { type: 'delete', of: mine.n });
-  c.send('attendee', { type: 'edit', of: mine.n, text: 'back again' }); // deleted: can't be edited
-  const t = c.state().timeline.filter(x => x.event === 'chat');
-  assert.deepEqual(t.map(x => [x.role, x.text, x.deleted || 0, x.edited || 0]), [['attendee', '', d.at, 0], ['host', 'great', 0, 0]]);
+  c.send('attendee', { type: 'group', secret: SECRET('b'), members: [] });            // not the attendee's to send
+  c.send('host', { type: 'group', secret: 'short', members: [] });                    // not a secret
+  assert.equal(c.state().group, null);
+  c.send('host', { type: 'group', secret: SECRET('a'), members: [ID('h'), { guid: 'junk' }, ID('g')] });
+  assert.deepEqual(c.state().group, { secret: SECRET('a'), members: [ID('g'), ID('h')] }, 'members without keys are dropped, in GUID order');
+  c.send('host', { type: 'group', secret: SECRET('c'), members: [ID('h')] });
   c.send('host', { type: 'happened' });
-  const d2 = c.send('host', { type: 'delete', of: theirs.n });
-  assert.equal(c.state().timeline.find(x => x.role === 'host' && x.n === theirs.n).deleted, d2.at, 'still deletable after it happened');
+  c.send('host', { type: 'group', secret: SECRET('d'), members: [ID('h')] });          // still in after it happened
+  assert.equal(c.state().group.secret, SECRET('d'));
+  assert.deepEqual(c.state().groups.map(g => g.secret), [SECRET('a'), SECRET('c'), SECRET('d')]);
 }
-// The host cancels: from accepted, waitlisted, or pending; the plan is called off, and chat stops.
+
+// replayGroup: oldest first; edits and deletions only of the sender's own chat messages; a deleted one can't be
+// edited; an edit applies even if its clock is behind the message's.
+{
+  const g = (guid, at, fields) => ({ guid, at, id: `${guid}-${at}`, ...fields });
+  const mine = g('me', 10, { type: 'chat', text: 'see you at 7' }), theirs = g('you', 11, { type: 'chat', text: 'great' });
+  const mail = { [SECRET('a')]: [
+    theirs, mine,
+    g('me', 9, { type: 'edit', of: mine.id, text: 'see you at 8' }),      // clock behind: still applies
+    g('you', 12, { type: 'edit', of: mine.id, text: 'hacked' }),          // not theirs to edit
+    g('me', 13, { type: 'edit', of: theirs.id, text: 'hacked' }),         // nor mine
+    g('me', 14, { type: 'edit', of: mine.id, text: '  ' }),               // empty: ignored
+    g('me', 15, { type: 'chat', text: '  ' }),                            // empty: ignored
+    g('you', 16, { type: 'delete', of: theirs.id }),
+    g('you', 17, { type: 'edit', of: theirs.id, text: 'back again' }),    // deleted: can't be edited
+  ], [SECRET('b')]: [g('me', 20, { type: 'chat', text: 'new secret' })], [SECRET('z')]: [g('me', 30, { type: 'chat', text: 'not mine to read' })] };
+  const t = replayGroup([SECRET('a'), SECRET('b')], mail);
+  assert.deepEqual(t.map(x => [x.guid, x.text, x.edited || 0, x.deleted || 0]),
+    [['me', 'see you at 8', 9, 0], ['you', '', 0, 16], ['me', 'new secret', 0, 0]]);
+  assert.equal(replayGroup([SECRET('a'), SECRET('a')], mail).length, 2, 'a secret given twice counts once');
+}
+
+// planGroup: what the host sends. A new secret to everyone in it the first time; the same one again, with the new
+// members, when someone joins or says hello; a new one, only to the people still in it, when someone who had it leaves.
+{
+  const HOSTK = ID('h');
+  const req = (id, status, hello, group) => ({ id, status, hello: { attendee: hello ? ID(hello) : null }, group, groups: group ? [group] : [] });
+  assert.equal(planGroup([req('c1', 'pending')], HOSTK, null), null, 'nobody in it yet');
+  assert.deepEqual(planGroup([req('c1', 'accepted')], HOSTK, null), { rekey: true, members: [HOSTK], chs: ['c1'] });
+  const cur = { secret: SECRET('a'), members: [HOSTK] };
+  // c1 has it; their hello arrives: same secret, new members, to c1.
+  let g = planGroup([req('c1', 'accepted', 'g1', cur)], HOSTK, cur);
+  assert.deepEqual(g, { rekey: false, members: [ID('g1'), HOSTK], chs: ['c1'] });
+  const cur2 = { secret: SECRET('a'), members: g.members }, have = { ...cur2 };
+  assert.equal(planGroup([req('c1', 'accepted', 'g1', have)], HOSTK, cur2), null, 'up to date');
+  // c2 joins: everyone gets the new members.
+  g = planGroup([req('c1', 'accepted', 'g1', have), req('c2', 'accepted', 'g2')], HOSTK, cur2);
+  assert.deepEqual(g, { rekey: false, members: [ID('g1'), ID('g2'), HOSTK], chs: ['c1', 'c2'] });
+  // c1 leaves after having it: a new secret, to c2 only.
+  g = planGroup([req('c1', 'withdrawn', 'g1', have), req('c2', 'accepted', 'g2', have)], HOSTK, cur2);
+  assert.deepEqual(g, { rekey: true, members: [ID('g2'), HOSTK], chs: ['c2'] });
+  // Someone who never had it (declined before) doesn't need a new one.
+  assert.equal(planGroup([req('c1', 'accepted', 'g1', have), req('c3', 'declined')], HOSTK, cur2), null);
+}
+
+// derive: my post's group chat (from my vault's secrets and the mail for them), and a todo while it needs sending.
+{
+  const c = channel('pq');
+  c.send('host', { type: 'answer', status: 'accepted' });
+  c.send('attendee', { type: 'hello', ...ID('g1') });
+  const me = { ...ID('h'), sign: HOST }, meK = { ...me, sign: KEY(HOST.x, HOST.y) };
+  const input = { me, posts: [{ post: post('pq', 1), signer: HOST }], channels: [{ id: 'k', role: 'host', opened: 1, messages: c.msgs }] };
+  let r = derive(input);
+  assert.deepEqual(r.todo.filter(t => t.type === 'group'), [{ type: 'group', pid: 'pq', rekey: true, members: [ID('g1'), meK], chs: ['k'] }]);
+  const groups = { pq: [{ secret: SECRET('a'), members: [ID('g1'), meK] }] };
+  c.send('host', { type: 'group', secret: SECRET('a'), members: [ID('g1'), meK] });
+  const groupMail = { [SECRET('a')]: [{ type: 'chat', guid: 'g1', id: 'x', at: 5, text: 'hi all' }] };
+  r = derive({ ...input, groups, groupMail });
+  assert.ok(!r.todo.some(t => t.type === 'group'), 'nothing to send');
+  assert.equal(r.hosting[0].group.secret, SECRET('a'));
+  assert.deepEqual(r.hosting[0].chat.map(t => t.text), ['hi all']);
+  // The attendee's side: the secret from the channel, and the same chat.
+  const a = derive({ me: { ...ID('g1'), sign: GUEST }, posts: [{ post: post('pq', 1), signer: HOST }], channels: [{ id: 'k', role: 'attendee', opened: 1, messages: c.msgs }], groupMail });
+  assert.equal(a.requests[0].group.secret, SECRET('a'));
+  assert.deepEqual(a.requests[0].chat.map(t => t.text), ['hi all']);
+}
+// The host cancels: from accepted, waitlisted, or pending; the plan is called off, and no group chat opens after.
 for (const before of ['accepted', 'waitlisted', 'pending']) {
   const c = channel('pc');
   if (before !== 'pending') c.send('host', { type: 'answer', status: before });
@@ -268,8 +333,8 @@ for (const before of ['accepted', 'waitlisted', 'pending']) {
   c.send('host', { type: 'cancel' });
   assert.equal(c.state().status, 'called-off', `cancel from ${before}`);
   assert.equal(c.state().timeline.at(-1).event, 'cancelled');
-  c.send('attendee', { type: 'chat', text: 'wait, why?' });
-  assert.ok(!c.state().timeline.some(t => t.event === 'chat'), 'no chat after it is called off');
+  c.send('host', { type: 'group', secret: SECRET('a'), members: [] });
+  assert.equal(c.state().group, null, 'no group chat after it is called off');
 }
 {
   const c = channel('pd');

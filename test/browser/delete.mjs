@@ -25,7 +25,7 @@ await B.ev(`[...document.querySelectorAll('.plan-card[data-id]')].find(c => c.qu
 await B.until(`document.getElementById('cancelPlan')`);
 await B.ev(`window.confirm = (q) => { window.asked = q; return true; }; document.getElementById('cancelPlan').click()`);
 await B.until(`document.getElementById('toast').textContent.startsWith('Cancelled')`);
-assert.match(await B.ev(`window.asked`), /^Cancel “Pickup basketball”\? Sam will be told/);
+assert.match(await B.ev(`window.asked`), /^Cancel “Pickup basketball”\? Everyone who asked to join \(1 person\) will be told/);
 await B.tab('plans'); await wait(1000);
 const card = `[...document.querySelectorAll('.plan-card')].find(c => c.querySelector('h2').textContent === 'Pickup basketball')`;
 assert.equal(await B.ev(`${card}.querySelector('.label').textContent`), 'Cancelled');

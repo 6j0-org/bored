@@ -8,12 +8,15 @@
 // - Channels: one per request to join. Both sides read both of a channel's inboxes, so either side's devices see
 //   the whole conversation. The person who asked keeps the channel secret in their vault (requests); the host gets
 //   it again from the join in their main inbox.
+// - Group chats: one per plan (see "Group chats" in public/posts.js), each in its own inbox. The host keeps the
+//   secrets it made for each post in its vault (posts[pid].groups); everyone else gets them on their channel.
 // - My own posts are in my vault (posts), with who each is shared with.
 // - Public posts are signed records the server keeps (/api/public). Everyone reads them, guests too, and checks
 //   each signature here. Requests to join them go to the host's main inbox like any other.
 //
 // Vault entries (public/secure.js has the rest):
-//   posts:    { [pid]: { record, audience: { groups, contacts }, sharedWith: [guid] } }  posts I host
+//   posts:    { [pid]: { record, audience: { groups, contacts }, sharedWith: [guid], groups: [{ secret, members }] } }
+//             posts I host (groups: the secrets of its group chat, oldest first)
 //   requests: { [channel secret]: { pid, join, reply: { chat, inbox }, at } }            my requests to join
 //   passed:   [pid]                                                                     posts I swiped no on
 //   passedAt: { [pid]: ms }                                    when, for the discard pile's order (older ones lack it)
@@ -24,9 +27,9 @@
 //                                               can't swap them later)
 import {
   vault, hasKeys, myPublicKeys, signRecord, openRecord, sealTo, openSealed, channelOf, sealChannel, openChannel, inboxIdOf,
-  sign, verify, b64u, helloText,
+  sign, verify, b64u, helloText, groupOf, sealGroup, openGroup, newGroupSecret,
 } from './secure.js';
-import { derive, nextMessage, LIVE, cleanGuests, guestsFor, MAX_GUEST_NAME } from './posts.js';
+import { derive, nextMessage, orderChannel, cleanMembers, LIVE, cleanGuests, guestsFor, MAX_GUEST_NAME } from './posts.js';
 import { changedFields } from './postfields.js';
 import { wallNow } from './when.js';
 
@@ -49,6 +52,8 @@ export function resetMail() {
     publicAsked: new Set(),  // pids of public posts asked for by ID (ones I've asked to join)
     publicChecked: new Map(),// record signature → the post, or null if it didn't check out
     invites: new Map(),      // invitations to connect mailed to me: token → { token, key, name }
+    groupMail: new Map(),    // group secret → Map(id → message), signatures checked
+    groupUnchecked: [],      // [{ secret, msg, check }] group messages from someone not (yet) in the group's members
   };
   view = null;
   pastRead = null;
@@ -141,6 +146,33 @@ async function checkHellos() {
   }
 }
 
+// Every group chat secret I know, with its newest members: the ones I made for my posts, and the ones hosts sent me
+// on my channels. Map secret → Map(GUID → { guid, chat, sign, inbox }).
+function knownGroups() {
+  const out = new Map();
+  const add = (secret, members) => out.set(secret, new Map(cleanMembers(members).map(p => [p.guid, p])));
+  for (const p of Object.values(vault.data.posts || {})) for (const g of p.groups || []) add(g.secret, g.members);
+  for (const c of box.channels.values()) {
+    if (c.role !== 'attendee') continue;
+    for (const m of orderChannel([...c.messages.values()]).ordered) if (m.type === 'group' && typeof m.secret === 'string') add(m.secret, m.members);
+  }
+  return out;
+}
+// Group messages are kept once their signature checks out with their sender's keys: a contact's saved ones, else the
+// ones in the group's members. One from someone who isn't in the members yet (the host hasn't sent the newest list)
+// waits for a later read; one that doesn't check out is dropped.
+async function checkGroupMail(fresh) {
+  const groups = knownGroups(), todo = [...box.groupUnchecked, ...fresh];
+  box.groupUnchecked = [];
+  for (const x of todo) {
+    const k = vault.data.contacts[x.msg.guid]?.keys || groups.get(x.secret)?.get(x.msg.guid);
+    if (!k) { if (box.groupUnchecked.length < 500) box.groupUnchecked.push(x); continue; }
+    if (!await x.check(k.sign)) continue;
+    if (!box.groupMail.has(x.secret)) box.groupMail.set(x.secret, new Map());
+    box.groupMail.get(x.secret).set(x.msg.id, x.msg);
+  }
+}
+
 // Read everything new and replay it. One at a time: a call while one is running waits for it and gets its result.
 let loading = null;
 export function loadMail({ act = true } = {}) {
@@ -197,11 +229,14 @@ async function read() {
   const me = myPublicKeys();
   if (!me.inbox || !vault.data.inbox) return;
   for (const [ch, r] of Object.entries(vault.data.requests || {})) addChannel(ch, 'attendee', r.at || 0, r.join);
-  // Main inbox first (it can bring new channels), then every channel's two inboxes, until nothing new.
+  // Main inbox first (it can bring new channels), then every channel's two inboxes (which can bring group chats),
+  // then every group chat's inbox, until nothing new.
+  const fresh = [];
   for (let round = 0; round < 10; round++) {
-    const chans = [...box.channels.values()];
+    const chans = [...box.channels.values()], secrets = [...knownGroups().keys()];
     const tokens = [vault.data.inbox];
     for (const c of chans) { const x = await channelOf(c.id); tokens.push(x.openerInbox, x.recipientInbox); }
+    for (const sec of secrets) tokens.push((await groupOf(sec)).inbox);
     const before = box.channels.size;
     const { mail, more } = await readInboxes(tokens);
     await readMainInbox(mail[0]);
@@ -211,9 +246,16 @@ async function read() {
         if (m && typeof m.id === 'string' && !chans[i].messages.has(m.id)) chans[i].messages.set(m.id, m);
       }
     }
-    if (!more && box.channels.size === before) break;
+    for (let i = 0; i < secrets.length; i++) {
+      for (const row of mail[1 + 2 * chans.length + i]) {
+        const opened = await openGroup(secrets[i], row.body);
+        if (opened && !box.groupMail.get(secrets[i])?.has(opened.msg.id)) fresh.push({ secret: secrets[i], ...opened });
+      }
+    }
+    if (!more && box.channels.size === before && knownGroups().size === secrets.length) break;
   }
   await checkHellos();
+  await checkGroupMail(fresh);
 }
 
 function myPostEntries() {
@@ -236,6 +278,8 @@ function replay() {
     passedAt: hasKeys() ? vault.data.passedAt || {} : {},
     deleted: hasKeys() ? vault.data.deleted || [] : [],
     hostGuests: hasKeys() ? Object.fromEntries(Object.entries(vault.data.posts || {}).map(([pid, p]) => [pid, (p.guests || []).length])) : {},
+    groups: hasKeys() ? Object.fromEntries(Object.entries(vault.data.posts || {}).map(([pid, p]) => [pid, p.groups || []])) : {},
+    groupMail: Object.fromEntries([...box.groupMail].map(([sec, m]) => [sec, [...m.values()]])),
     now: wallNow(),
   });
 }
@@ -264,6 +308,7 @@ async function act_() {
       else if (t.type === 'status') await setPostStatus(t.pid, t.status);
       else if (t.type === 'happened') await sendOn(t.ch, { type: 'happened' });
       else if (t.type === 'next') await postNext(t);
+      else if (t.type === 'group') await sendGroupSecret(t);
       sent = true;
     } catch (e) { console.warn('todo', e); }
   }
@@ -309,6 +354,40 @@ export async function sendOn(ch, fields, { poke = true } = {}) {
   // My own hello is already checked: give it my keys, like checkHellos does for the ones read back.
   if (msg.type === 'hello') { const me = myPublicKeys(); box.helloChecked.set(msg.id, { guid: me.guid, chat: me.chat, sign: me.sign, inbox: me.inbox }); }
   c.messages.set(msg.id, { ...msg, ...(box.helloChecked.get(msg.id) || {}) });
+  view = replay();
+  return msg;
+}
+
+// A post's group chat, as its host (see planGroup in public/posts.js): a new secret, or new members for the current
+// one, saved in my vault first, then sent to the channels that need it.
+async function sendGroupSecret({ pid, rekey, members, chs }) {
+  let secret = null;
+  await vault.update(api, (d) => {
+    const p = d.posts?.[pid];
+    if (!p) return;
+    p.groups ||= [];
+    const cur = p.groups[p.groups.length - 1];
+    if (rekey || !cur) { secret = newGroupSecret(); p.groups.push({ secret, members }); }
+    else { cur.members = members; secret = cur.secret; }
+  });
+  if (!secret) return;
+  for (const ch of chs) await sendOn(ch, { type: 'group', secret, members }, { poke: false });
+}
+
+// Send a message to a plan's group chat (see "Group chats" in public/posts.js): { type: 'chat', text },
+// { type: 'edit', of, text }, or { type: 'delete', of }. group is the plan's newest { secret, members }. Everyone
+// else in it gets a poke.
+export async function sendGroup(group, fields) {
+  if (!group?.secret) throw new Error("The chat isn't ready yet. Try again in a moment.");
+  const me = myPublicKeys();
+  const msg = { ...fields, guid: me.guid, id: randomId(), at: Date.now() };
+  const items = [{ inbox: await inboxIdOf((await groupOf(group.secret)).inbox), body: await sealGroup(group.secret, msg) }];
+  for (const p of cleanMembers(group.members)) {
+    if (p.guid !== me.guid && p.inbox) items.push({ inbox: p.inbox, body: (await sealTo(p.chat, p.inbox, { type: 'poke' })).body });
+  }
+  await postMail(items);
+  if (!box.groupMail.has(group.secret)) box.groupMail.set(group.secret, new Map());
+  box.groupMail.get(group.secret).set(msg.id, msg);
   view = replay();
   return msg;
 }

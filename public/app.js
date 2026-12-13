@@ -7,7 +7,7 @@ import { locationHtml, mountLocationField, pickLocation, PIN_SVG, parseLatLon } 
 import { mountFeedback } from './feedback.js';
 import { parseWhen, parseEnd, shiftEnd, repeatOptions, whenLabel as fmtWhen, localToday, occursBetween, sunsetAt, nextOccurrence, wallNow, occurrenceOver } from './when.js';
 import {
-  initMail, resetMail, loadMail, mailView, requestJoin, sendOn, pass, unpass, deletePassed, savePost, setPostStatus, reshare,
+  initMail, resetMail, loadMail, mailView, requestJoin, sendOn, sendGroup, pass, unpass, deletePassed, savePost, setPostStatus, reshare,
   invitesForMe, answerInvite, sendInvite, declinedInvites, keysFor, myInboxTokens, setGuests, setHostGuests, hostGuestsOf, loadPast,
 } from './mail.js';
 import { LIVE, MAX_GUEST_NAME } from './posts.js';
@@ -346,23 +346,41 @@ const avatar = (key, cls = '') => key
 // The name I introduce myself with (Profile), offered as what new people should call me. Kept in my vault.
 const myName = () => (hasKeys() && vault.data.profile?.name) || '';
 
-// An avatar to click: a contact's opens my contact info for them; a stranger hosting a post (pid) can be invited to
-// connect. Anyone else's is just a picture. The clicks are handled once, for the whole page, below.
+// An avatar to click: a contact's opens my contact info for them; a stranger I can reach, the host of a post (pid) or
+// someone in one of my plans (reachOf), can be invited to connect. Anyone else's (mine, someone I blocked) is just a
+// picture. The clicks are handled once, for the whole page, below.
 function personAvatar(guid, cls = '', { pid = null, icon = null } = {}) {
   if (guid && isContact(guid)) {
     return `<button type="button" class="avatar-btn" data-person="${esc(guid)}" title="Your contact info for ${esc(displayName(guid))}">${avatar(guid, cls)}</button>`;
   }
-  if (pid && state.me && hasKeys()) {
+  const can = state.me && hasKeys();
+  if (can && pid) {
     return `<button type="button" class="avatar-btn" data-invite-host="${esc(pid)}" title="Invite them to connect">${avatar(guid || icon, cls)}</button>`;
   }
+  if (can && guid && guid !== state.me.guid && !isBlocked({ guid }) && reachOf(guid)) {
+    return `<button type="button" class="avatar-btn" data-invite-guid="${esc(guid)}" title="Invite them to connect">${avatar(guid, cls)}</button>`;
+  }
   return avatar(guid || icon, cls);
+}
+// Where to send someone in one of my plans an invitation: their main inbox and chat key, from their hello or the
+// members of a plan's group chat (which the host checked against their hellos). Never asked of the server, which
+// would tell it who's in a plan together. null if they're in none of my plans.
+function reachOf(guid) {
+  const v = mailView();
+  const found = [
+    ...(v?.requests || []).flatMap(r => [r.hello.host, ...(r.group?.members || [])]),
+    ...(v?.hosting || []).flatMap(h => [...(h.group?.members || []), ...h.requests.map(r => r.hello.attendee)]),
+  ].find(p => p?.guid === guid && p.chat && p.inbox);
+  return found ? { chat: found.chat, inbox: found.inbox } : null;
 }
 document.addEventListener('click', (e) => {
   const person = e.target.closest('[data-person]');
   // Redraw after an edit, except on a deck, which would start over (its names catch up on the next refresh).
   if (person) return openContactSheet(person.dataset.person, () => { if (!['discover', 'confirm'].includes(state.tab)) render(); });
   const host = e.target.closest('[data-invite-host]');
-  if (host) inviteHost(host.dataset.inviteHost);
+  if (host) return inviteHost(host.dataset.inviteHost);
+  const someone = e.target.closest('[data-invite-guid]'), guid = someone?.dataset.inviteGuid, reply = guid && reachOf(guid);
+  if (reply) inviteToConnect({ reply, to: guid, icon: guid });
 });
 
 // Add people to my contacts, unnamed unless names[guid] gives a nickname to start with.
@@ -396,14 +414,18 @@ async function syncConnections() {
 const inviteOf = (id) => { const v = vault.data.invites?.[id]; return typeof v === 'string' ? { token: v } : v || null; };
 const inviteLink = ({ token, key, name }) =>
   `${location.origin}/#${new URLSearchParams({ invite: token, ...(key ? { key } : {}), ...(name ? { name } : {}) })}`;
-// Ask for the nickname to suggest, then create the invitation and share it.
+// The Connect dialogs' field for the name I introduce myself with: my Profile name to start with, in the sentence
+// they'll see, so I can change it right there.
+const connectNameField = (field) => `<input name="${field}" class="inline-name" required maxlength="60" placeholder="Your name"
+  aria-label="Your name" value="${esc(myName())}" autocomplete="off">`;
+const CONNECT_NAME_NOTE = 'The name is from your profile. You can change it here.';
+// Ask for the name to introduce myself with, then create the invitation and share it.
 function createInvite() {
   const { sheet, close } = openSheet(`
     <form class="stack panel">
-      <h2>New invitation</h2>
-      <label>What should they call you?
-        <input name="name" required maxlength="60" placeholder="e.g. Evan from the garden club" value="${esc(myName())}" autocomplete="off"></label>
-      <p class="note">This is in the link, as a suggested nickname for you. They can change it; only they see what they pick.</p>
+      <h2>Connect</h2>
+      <p class="connect-line">${connectNameField('name')} is inviting you to connect.</p>
+      <p class="note">This is what they'll see when they open the link. ${CONNECT_NAME_NOTE}</p>
       <div class="two">
         <button type="button" class="btn ghost" data-cancel>Cancel</button>
         <button class="btn">Create and share</button>
@@ -494,41 +516,37 @@ async function previewInvite(token) {
     : info.requested ? "You've already asked to connect. They'll see it in their Confirm tab." : '';
   return info;
 }
-// Ask whether to connect through an invitation (a link someone shared, or one mailed to me): my nickname for them
-// (their suggestion to start with) and what they should call me (my Profile name to start with). Resolves to 'sent',
-// 'no', or 'signin' (not signed in yet).
+// Ask whether to connect through an invitation (a link someone shared, or one mailed to me), introducing myself with my
+// Profile name (I can change it here). They start in my contacts under the name they introduced themselves with.
+// Resolves to 'sent', 'no', or 'signin' (not signed in yet).
 function connectSheet({ token, key, name, info, ready }) {
   return new Promise((resolve) => {
     const done = (r) => { close(); resolve(r); };
     const { sheet, close } = openSheet(`
     <form class="panel stack">
-      <h2>Invitation to connect</h2>
+      <h2>Connect</h2>
       <div class="invite-from">${avatar(info.icon, 'big')}</div>
-      <p>${name ? `<b>${esc(name)}</b> invited you` : 'Someone invited you'} to connect. If you say yes, they'll be asked
-        to confirm. Once they do, you'll be in each other's contacts and can share private posts with each other.</p>
+      <p>${name ? `<b>${esc(name)}</b>` : 'Someone'} is inviting you to connect.</p>
       ${ready ? `
-      <label>Your nickname for them
-        <input name="theirName" required maxlength="60" placeholder="e.g. Evan from the garden club" value="${esc(name || '')}" autocomplete="off"></label>
-      <label>What should they call you?
-        <input name="myName" required maxlength="60" placeholder="e.g. Sam from book club" value="${esc(myName())}" autocomplete="off"></label>
-      <p class="note">Nicknames are private: only you see the one you give them, and only they see the one they give
-        you. What you suggest is encrypted so only they can read it.</p>`
+      <p class="connect-line">Introduce yourself as ${connectNameField('myName')}?</p>
+      <p class="note">${CONNECT_NAME_NOTE} Once they confirm, you'll be in each other's contacts and can share private
+        posts with each other.</p>`
       : '<p class="note">Sign in first. This invitation will be waiting.</p>'}
       <div class="two">
         <button type="button" class="btn ghost" data-no>No thanks</button>
-        <button class="btn">${ready ? 'Ask to connect' : 'Sign in'}</button>
+        <button class="btn">${ready ? 'Connect' : 'Sign in'}</button>
       </div>
     </form>`, { onDismiss: () => done('no') });
     sheet.querySelector('[data-no]').onclick = () => done('no');
     sheet.querySelector('form').onsubmit = async (e) => {
       e.preventDefault();
       if (!ready) return done('signin');
-      const theirName = e.target.theirName.value.trim(), mine = e.target.myName.value.trim();
-      if (!theirName || !mine) return;
+      const mine = e.target.myName.value.trim();
+      if (!mine) return;
       try {
         const note = await sealForInvite(key, mine);
         const { status } = await api('/api/invites/accept', { method: 'POST', body: { token, note } });
-        await vault.update(api, (d) => { d.pendingNames ||= {}; d.pendingNames[info.icon] = theirName; });
+        if (name) await vault.update(api, (d) => { d.pendingNames ||= {}; d.pendingNames[info.icon] = name; });
         if (status === 'connected') { await syncConnections(); toast("You're already connected with them."); }
         else toast("Request sent. You'll be connected once they confirm.");
         done('sent');
@@ -538,32 +556,25 @@ function connectSheet({ token, key, name, info, ready }) {
 }
 
 // Nobody becomes a contact without both saying yes. Inviting someone to connect: the host of a post (a stranger:
-// their avatar in Discover), or the person in a plan's chat (matching doesn't connect anyone). The invitation is
-// mailed to them (sendInvite) and shows in their Confirm tab, where they pick their nickname for me. It's only for
+// their avatar in Discover), or someone in one of my plans (their avatar there: matching doesn't connect anyone). The invitation is
+// mailed to them (sendInvite) and shows in their Confirm tab, where they introduce themselves back. It's only for
 // them: when they say yes, my browser confirms it for me (confirmDirectInvites), since sending it already said yes,
-// and they get the nickname I picked for them here.
+// and they start in my contacts under the name they introduced themselves with.
 function inviteHost(pid) {
   const post = mailView()?.posts.get(pid);
   if (!post) return toast('That post is gone.');
-  inviteToConnect({ reply: post.reply, to: post.signer?.x, icon: post.signer ? `${post.signer.x}.${post.signer.y}` : null,
-    about: `The host of <b>${esc(post.title)}</b>` });
+  inviteToConnect({ reply: post.reply, to: post.signer?.x, icon: post.signer ? `${post.signer.x}.${post.signer.y}` : null });
 }
-function inviteToConnect({ reply, to, icon, about }) {
+function inviteToConnect({ reply, to, icon }) {
   if (Object.values(vault.data.invites || {}).some(i => i?.direct && i.to === to)) {
     return toast("You've already invited them. They'll see it in their Confirm tab.");
   }
   const { sheet, close } = openSheet(`
     <form class="stack panel">
-      <h2>Invite them to connect</h2>
+      <h2>Connect</h2>
       <div class="invite-from">${avatar(icon, 'big')}</div>
-      <p>${about} gets your invitation in their Confirm tab. If they say yes, you'll be in each other's contacts and
-        can share private posts with each other.</p>
-      <label>Your nickname for them
-        <input name="their" required maxlength="60" placeholder="e.g. Sam from book club" autocomplete="off"></label>
-      <label>What should they call you?
-        <input name="name" required maxlength="60" placeholder="e.g. Evan from the garden club" value="${esc(myName())}" autocomplete="off"></label>
-      <p class="note">Nicknames are private: only you see the one you give them, and only they see the one you
-        suggest (they can change it).</p>
+      <p class="connect-line">${connectNameField('name')} is inviting you to connect.</p>
+      <p class="note">This is what they'll see in their Confirm tab. ${CONNECT_NAME_NOTE}</p>
       <div class="two">
         <button type="button" class="btn ghost" data-cancel>Cancel</button>
         <button class="btn">Send invitation</button>
@@ -572,13 +583,13 @@ function inviteToConnect({ reply, to, icon, about }) {
   sheet.querySelector('[data-cancel]').onclick = close;
   sheet.querySelector('form').onsubmit = async (e) => {
     e.preventDefault();
-    const name = e.target.name.value.trim(), their = e.target.their.value.trim();
-    if (!name || !their) return;
+    const name = e.target.name.value.trim();
+    if (!name) return;
     let id = null;
     try {
       const inv = await api('/api/invites', { method: 'POST' });
       id = inv.id;
-      const entry = { token: inv.token, key: newInviteKey(), name, direct: true, to, their };
+      const entry = { token: inv.token, key: newInviteKey(), name, direct: true, to };
       await vault.update(api, (d) => { d.invites ||= {}; d.invites[id] = entry; });
       await sendInvite(reply, entry);
       close();
@@ -594,7 +605,7 @@ function inviteToConnect({ reply, to, icon, about }) {
   sheet.querySelector('input').focus();
 }
 // Requests to connect through invitations I mailed to someone (inviteToConnect): confirm them, add them to my
-// contacts with the nickname I picked (or, for invitations from before that, the one they suggested), and delete the
+// contacts with the name they introduced themselves with (or, for older invitations, the nickname I picked), and delete the
 // invitation (it was only for them). Returns the other requests.
 async function confirmDirectInvites(requests) {
   const rest = [];
@@ -837,25 +848,25 @@ function mountPile(el, { items, renderCard, label, onChange, onDelete, yesLabel,
 
 // ---------- views ----------
 
-// Unread chat messages in Plans. What I've read is kept in the vault, so reading a chat on one device clears it on all
-// of them: chatRead is { channel: the highest n of the other side's chat messages I've had open }. Accounts from
-// before this have no chatRead; their first one counts everything already there as read, so old chats don't all
-// light up at once.
-const theirChats = (m) => m.state.timeline.filter(t => t.event === 'chat' && t.role !== m.role);
-const theirLastN = (m) => Math.max(0, ...theirChats(m).map(t => t.n || 0));
-function unreadCount(m) {
+// Unread messages in Plans' group chats. What I've read is kept in the vault, so reading a chat on one device clears
+// it on all of them: chatRead is { plan id: when the newest of other people's messages I've had open was sent }.
+// Accounts from before this have no chatRead; their first one counts everything already there as read, so old chats
+// don't all light up at once.
+const theirChats = (p) => p.chat.filter(t => t.guid !== state.me?.guid && !t.deleted && !isBlocked({ guid: t.guid }));
+const theirLastAt = (p) => Math.max(0, ...theirChats(p).map(t => t.at));
+function unreadCount(p) {
   const read = vault.data.chatRead;
-  if (!read || isBlocked({ guid: m.other })) return 0;
-  return theirChats(m).filter(t => !t.deleted && (t.n || 0) > (read[m.ch] || 0)).length;
+  if (!read) return 0;
+  return theirChats(p).filter(t => t.at > (read[p.id] || 0)).length;
 }
 let chatReadSaving = null;
-function markChatsRead(ms) {
+function markChatsRead(ps) {
   if (!hasKeys() || chatReadSaving) return chatReadSaving;
-  const read = vault.data.chatRead || {}, todo = ms.filter(m => theirLastN(m) > (read[m.ch] || 0));
+  const read = vault.data.chatRead || {}, todo = ps.filter(p => theirLastAt(p) > (read[p.id] || 0));
   if (vault.data.chatRead && !todo.length) return null;
   chatReadSaving = vault.update(api, (d) => {
     d.chatRead ||= {};
-    for (const m of todo) d.chatRead[m.ch] = Math.max(d.chatRead[m.ch] || 0, theirLastN(m));
+    for (const p of todo) d.chatRead[p.id] = Math.max(d.chatRead[p.id] || 0, theirLastAt(p));
   }).catch(err => console.warn('chatRead', err)).finally(() => { chatReadSaving = null; });
   return chatReadSaving;
 }
@@ -863,7 +874,7 @@ function markChatsRead(ms) {
 function unreadPlans(view = mailView()) {
   if (!view || !hasKeys()) return [];
   const deleted = new Set(vault.data.deletedPlans || []);
-  return mailMatches(view).filter(m => m.status !== 'waitlisted' && !deleted.has(m.ch));
+  return mailPlans(view).filter(p => p.status !== 'waitlisted' && !deleted.has(p.id));
 }
 
 // Tab badges: connection requests from the server, plus requests from the mail (public/mail.js), and unread messages
@@ -1276,7 +1287,7 @@ function openScreen(open) {
   render();
 }
 // Mail is encrypted, so the server's notification only says "New activity". The newest thing in my mail is almost
-// certainly what it was about: a match's chat (or what happened in it), a request waiting for my answer, or an
+// certainly what it was about: a plan's group chat (or what happened in it), a request waiting for my answer, or an
 // invitation to connect. Anything else, like a private post shared with me, is in Discover.
 function mailDestination(view) {
   const channels = [
@@ -1285,10 +1296,13 @@ function mailDestination(view) {
   ].sort((a, b) => b.r.updatedAt - a.r.updatedAt);
   // Invitations sent before they carried a time count as oldest.
   const newest = channels[0], invites = invitesForMe(), inviteAt = Math.max(0, ...invites.map(i => Number(i.at) || 0));
-  if (invites.length && (!newest || inviteAt >= newest.r.updatedAt)) return { tab: 'confirm' };
+  const chatted = mailPlans(view).filter(p => theirChats(p).length).sort((a, b) => theirLastAt(b) - theirLastAt(a))[0];
+  const chatAt = chatted ? theirLastAt(chatted) : 0;
+  if (invites.length && (!newest || inviteAt >= newest.r.updatedAt) && inviteAt >= chatAt) return { tab: 'confirm' };
+  if (chatted && (!newest || chatAt >= newest.r.updatedAt)) return { tab: 'plans', chat: chatted.id };
   if (!newest) return { tab: 'discover' };
   const { r, host } = newest;
-  if (['accepted', 'attended', 'withdrawn', 'called-off'].includes(r.status)) return { tab: 'plans', chat: `m:${r.id}` };
+  if (['accepted', 'attended', 'withdrawn', 'called-off'].includes(r.status)) return { tab: 'plans', chat: `p:${r.pid}` };
   if (r.status === 'waitlisted') return { tab: 'plans' };
   if (host && r.status === 'pending') return { tab: 'confirm' };
   return { tab: 'discover' };
@@ -1462,9 +1476,9 @@ function deleteAccountHtml(idMode) {
   return `<div class="section-title">Delete account</div>
     <div class="notice warn"><b>Deleting your account erases everything Bored's server has for it, right away, and
       there's no recovery.</b> That's your keys and encrypted vault (contacts, nicknames, and settings), your posts,
-      your requests to join, your side of every chat, your invitations and connections, the posts you reported, your
-      feedback and replies, and your notifications. Posts you're hosting that are still on are cancelled first, so
-      the people they're shared with are told. People you've chatted with keep their own side of the chat.
+      your requests to join and your side of each of them, your invitations and connections, the posts you reported,
+      your feedback and replies, and your notifications. Posts you're hosting that are still on are cancelled first,
+      so the people they're shared with are told. What you said in plans' group chats stays with the people in them.
       ${isDemo() ? 'This demo account would be deleted after a day anyway; you get a fresh one right after.' : ''}</div>
     <form class="stack" id="deleteAccount">
       <label>To confirm, type the last 4 characters of your Account ID. It's at the very bottom of this page.
@@ -2161,7 +2175,7 @@ const mailRequestCard = (o) => {
         ${o.guests?.length ? `<p class="guests-shown">Bringing ${esc(guestsText(o.guests))}</p>` : ''}
         ${o.note ? `<div class="details">“${esc(clean(o.note))}”</div>` : ''}
         ${o.full ? `<p class="note">There isn't room for ${o.guests?.length ? 'them and their guests' : 'them'}, so saying yes puts them on the waitlist. They'll be matched automatically when ${o.guests?.length ? 'enough spots open' : 'a spot opens'}.</p>` : ''}
-        <p class="note">${known ? "One of your contacts." : "Someone you don't know yet: you'll see who it is once you say yes."}</p>
+        <p class="note">${known ? "One of your contacts." : "Someone you don't know yet."}</p>
       </div>`;
 };
 
@@ -2227,12 +2241,12 @@ async function viewConfirm(v) {
   };
 
   // The discard pile: what I've answered and can still change. Requests to join I said no to, waitlisted, or said yes
-  // to without chatting yet (after that, it's changed from Plans); connection requests and invitations I said no to.
+  // to (taking back a yes takes them out of the plan's group chat); connection requests and invitations I said no to.
   const sqlTime = (t) => Date.parse(String(t || '').replace(' ', 'T') + 'Z') || 0;
   const loadPile = async () => {
     const declined = await withNames(await api('/api/connection-requests?answered=1').catch(() => []));
     const mail = (mailView()?.hosting || []).filter(h => LIVE.includes(h.post.status)).flatMap(h => h.requests
-      .filter(r => r.status === 'declined' || r.status === 'waitlisted' || (r.status === 'accepted' && !r.chatted))
+      .filter(r => ['declined', 'waitlisted', 'accepted'].includes(r.status))
       .map(r => ({ kind: 'mail', id: `m:${r.id}`, ch: r.id, pid: h.post.pid, title: h.post.title, note: r.note, interest: r.interest, from: r.from,
         guid: r.hello.attendee?.guid || null, status: r.status, yes: r.status !== 'declined', at: r.updatedAt })));
     const icons = await blockedIcons();
@@ -2258,7 +2272,7 @@ async function viewConfirm(v) {
   const answerJoin = async (o, yes) => {
     const status = yes ? mailAnswer(mailView(), o.pid, o.ch) : 'declined';
     await sendOn(o.ch, { type: 'answer', status });
-    if (status === 'accepted') showMatch(o.from && isContact(o.from) ? o.from : null, o.title, `m:${o.ch}`);
+    if (status === 'accepted') showMatch(o.from && isContact(o.from) ? o.from : null, o.title, `p:${o.pid}`);
     else if (status === 'waitlisted') toast(`Added them to the waitlist for “${o.title}”`);
     loadMail().then(shellRefreshBadges, () => {}); // say hello, so each side knows who the other is
   };
@@ -2288,10 +2302,9 @@ async function viewConfirm(v) {
           await api(`/api/connection-requests/${o.id}/undo`, { method: 'POST' });
           await connected(await api(`/api/connection-requests/${o.id}/respond`, { method: 'POST', body: { yes: true } }), o);
         } else {
-          // Read first: it may have changed since the pile was drawn (a chat started, the post filled up).
+          // Read first: it may have changed since the pile was drawn (they dropped out, the post filled up).
           const r = (await loadMail().catch(() => mailView()))?.hosting.flatMap(h => h.requests).find(x => x.id === o.ch);
           if (!r || r.status !== o.status) { drawPile(); throw new Error('That changed in the meantime. Have another look.'); }
-          if (r.chatted) { drawPile(); throw new Error("You've already started chatting, so change it from Plans."); }
           await sendOn(o.ch, { type: 'undo' });
           await answerJoin(o, yes);
           if (!yes) toast(`Said no thanks for “${o.title}”`);
@@ -2344,7 +2357,7 @@ function showMatch(otherGuid, title, matchId) {
     <h1>It's on!</h1>
     <div class="pair">${avatar(state.me.guid)}${avatar(otherGuid)}</div>
     <p>You and <b>${esc(known ? displayName(otherGuid) : 'someone new')}</b> are teaming up on<br><b>${esc(title)}</b></p>
-    ${known ? '' : `<p style="opacity:.8;font-size:.9rem">Want to stay in touch afterwards? Invite them to connect from the chat. You'll only be contacts if you both say yes.</p>`}
+    ${known ? '' : `<p style="opacity:.8;font-size:.9rem">Want to stay in touch afterwards? ${Tap} their picture in the chat to invite them to connect. You'll only be contacts if you both say yes.</p>`}
     <button class="btn ghost" id="mChat">Send a message</button>
     <button class="btn ghost" id="mKeep">Keep swiping</button>`;
   document.body.appendChild(o);
@@ -2362,32 +2375,49 @@ function shellRefreshBadges() {
   });
 }
 
-// Matches (public/mail.js), as rows for Plans. id is "m:<channel>".
-// Waitlisted requests are only mine as an attendee. The other person is known from their hello (or, for a private
-// post I asked to join, from the share it came in).
-function mailMatches(view) {
-  const row = (r, role, post) => {
-    const other = r.hello[role === 'host' ? 'attendee' : 'host']?.guid || (role === 'attendee' ? post.host : null) || null;
-    const last = [...r.timeline].reverse().find(t => t.event === 'chat' && !t.deleted);
-    return { id: `m:${r.id}`, ch: r.id, role, status: r.status, reconfirm: r.reconfirm, other, state: r, post,
-      title: post.title, when_text: post.when_text, end_text: post.end_text, location: post.location, location_name: post.location_name, online: post.online,
-      last_message: last?.text || '' };
+// Plans (public/mail.js), one per post, each with its group chat: id is "p:<pid>". As an attendee, a plan is my
+// request (ch, state); waitlisted ones are only mine. As a host, it's everyone matched on my post (requests), and
+// its status is the best of theirs: on while anyone's in. host is the host's GUID, known from their hello (or, for a
+// private post I asked to join, from the share it came in). chat: the group chat's lines; group: its newest secret.
+const PLAN_STATUSES = ['accepted', 'attended', 'withdrawn', 'called-off'];
+function mailPlans(view) {
+  const plan = (o) => {
+    const last = [...o.chat].reverse().find(t => !t.deleted);
+    return { ...o, last, updatedAt: Math.max(o.updatedAt, last?.at || 0), pid: o.post.pid, title: o.post.title, when_text: o.post.when_text,
+      end_text: o.post.end_text, location: o.post.location, location_name: o.post.location_name, online: o.post.online };
   };
-  return [
-    ...(view?.requests || []).filter(r => r.post && ['accepted', 'attended', 'withdrawn', 'called-off', 'waitlisted'].includes(r.status)).map(r => row(r, 'attendee', r.post)),
-    ...(view?.hosting || []).flatMap(h => h.requests.filter(r => ['accepted', 'attended', 'withdrawn', 'called-off'].includes(r.status)).map(r => row(r, 'host', h.post))),
-  ].sort((a, b) => b.state.updatedAt - a.state.updatedAt);
+  const mine = (view?.requests || []).filter(r => r.post && [...PLAN_STATUSES, 'waitlisted'].includes(r.status)).map(r => plan({
+    id: `p:${r.pid}`, role: 'attendee', ch: r.id, state: r, requests: [r], status: r.status, reconfirm: r.reconfirm, post: r.post,
+    host: r.hello.host?.guid || r.post.host || null, chat: r.chat, group: r.group, updatedAt: r.updatedAt }));
+  const hosted = (view?.hosting || []).map(h => {
+    const reqs = h.requests.filter(r => PLAN_STATUSES.includes(r.status));
+    if (!reqs.length) return null;
+    const any = (s) => reqs.some(r => r.status === s);
+    return plan({ id: `p:${h.post.pid}`, role: 'host', requests: reqs, post: h.post, host: state.me?.guid || null,
+      status: any('accepted') ? 'accepted' : any('attended') ? 'attended' : any('called-off') ? 'called-off' : 'withdrawn',
+      reconfirm: reqs.some(r => r.status === 'accepted' && r.reconfirm), chat: h.chat, group: h.group,
+      updatedAt: Math.max(...reqs.map(r => r.updatedAt)) });
+  }).filter(Boolean);
+  return [...mine, ...hosted].sort((a, b) => b.updatedAt - a.updatedAt);
 }
+// Everyone in a plan I know of, the host first: from the group chat's members, and (as host) the hellos of everyone
+// accepted or there. Includes me.
+function planPeople(p) {
+  const inIt = p.role === 'host' ? p.requests.filter(r => ['accepted', 'attended'].includes(r.status)).map(r => r.hello.attendee?.guid) : [];
+  return [...new Set([p.host, state.me?.guid, ...(p.group?.members || []).map(x => x.guid), ...inIt].filter(Boolean))];
+}
+// Who said a chat line: "You", the name I gave a contact, or "Someone".
+const speaker = (guid) => guid === state.me?.guid ? 'You' : nameOrSomeone(guid);
 const nameOrSomeone = (guid) => displayName(guid) || 'Someone';
 
 async function viewPlans(v) {
   if (state.chat) return viewChat(v, state.chat);
   const mail = await loadMail().catch(() => mailView());
-  const matches = mailMatches(mail);
+  const matches = mailPlans(mail);
   // Unread counts too, since reading a chat on another device changes them without changing the mail.
   const key = (ms) => JSON.stringify([ms, ms.map(unreadCount)]), shown = key(matches);
   keepFresh(v, async () => {
-    const m = mailMatches(await loadMail());
+    const m = mailPlans(await loadMail());
     if (key(m) !== shown && state.tab === 'plans' && !state.chat) { shellRefreshBadges(); await viewPlans(v); }
   });
   if (!matches.length) {
@@ -2401,7 +2431,7 @@ async function viewPlans(v) {
   // hides it from me, on all my devices; nobody is told.
   const deleted = new Set(vault.data.deletedPlans || []);
   const active = matches.filter(m => m.status === 'accepted'), waiting = matches.filter(m => m.status === 'waitlisted');
-  const past = matches.filter(m => !['accepted', 'waitlisted'].includes(m.status) && !deleted.has(m.ch));
+  const past = matches.filter(m => !['accepted', 'waitlisted'].includes(m.status) && !deleted.has(m.id));
   // Full cards, like Discover's, each labelled with where the plan stands and who's in it. A card opens its chat.
   const label = (m) =>
     m.status === 'attended' ? ['done', 'Done']
@@ -2409,12 +2439,20 @@ async function viewPlans(v) {
     : m.status === 'called-off' ? ['pass', 'Cancelled']
     : m.reconfirm ? ['warn', m.role === 'attendee' ? 'Re-confirm?' : 'Awaiting OK']
     : ['in', "It's on"];
-  const guestsLine = (m) => m.state.guests?.length
-    ? `<small class="guests-shown">${m.role === 'attendee' ? 'You' : 'They'}'re bringing ${esc(guestsText(m.state.guests))}</small>` : '';
-  const who = (m) => `${personAvatar(m.other)}
-    <div><b>${m.role === 'attendee' ? `Hosted by ${esc(nameOrSomeone(m.other))}` : `${esc(nameOrSomeone(m.other))} is going`}</b>
+  // Who's bringing guests: me, as an attendee; as the host, each person still in who is.
+  const guestsLine = (m) => m.role === 'attendee'
+    ? m.state.guests?.length ? `<small class="guests-shown">You're bringing ${esc(guestsText(m.state.guests))}</small>` : ''
+    : m.requests.filter(r => r.status === 'accepted' && r.guests?.length)
+      .map(r => `<small class="guests-shown">${esc(nameOrSomeone(r.hello.attendee?.guid))} is bringing ${esc(guestsText(r.guests))}</small>`).join('');
+  // Everyone else in it (a few faces), who's hosting or how many are in, and the newest message.
+  const who = (m) => {
+    const people = planPeople(m), others = people.filter(g => g !== state.me.guid), last = m.last;
+    return `${others.length ? `<div class="avatars">${others.slice(0, 4).map(g => personAvatar(g)).join('')}</div>` : ''}
+    <div><b>${m.role === 'attendee' ? `Hosted by ${esc(nameOrSomeone(m.host))}` : `${people.length} ${m.status === 'accepted' ? 'going' : 'in it'}, counting you`}</b>
+      ${m.role === 'attendee' && people.length > 2 ? `<small>${people.length} ${m.status === 'accepted' ? 'going' : 'in it'}, counting you</small>` : ''}
       ${guestsLine(m)}
-      ${m.last_message && !isBlocked({ guid: m.other }) ? `<small>${esc(clean(m.last_message))}</small>` : ''}</div>`;
+      ${last && !isBlocked({ guid: last.guid }) ? `<small>${esc(speaker(last.guid))}: ${esc(clean(last.text))}</small>` : ''}</div>`;
+  };
   // Someone who asked to join can change who they're bringing while they're in or waitlisted.
   const guestsItem = (m) => m.role === 'attendee' && ['accepted', 'waitlisted'].includes(m.status) && m.post.max_guests > 0
     ? [[`Guests${m.state.guests?.length ? ` (${m.state.guests.length})` : ''}`, `data-guests-ch="${esc(m.ch)}"`]] : [];
@@ -2428,7 +2466,7 @@ async function viewPlans(v) {
     <div class="card flat plan-card" data-search-item role="button" tabindex="0" data-id="${m.id}" aria-label="Chat about ${esc(m.title)}${unreadText}">
       ${unread ? `<span class="badge unread" aria-hidden="true">${unread}</span>` : ''}
       <span class="label ${cls}">${esc(text)}</span>
-      ${eventCard(mailCard(m.post), { who: who(m), mine: m.role === 'host', menu: deletable ? [['Delete', `data-delete-plan="${esc(m.ch)}"`, true]]
+      ${eventCard(mailCard(m.post), { who: who(m), mine: m.role === 'host', menu: deletable ? [['Delete', `data-delete-plan="${esc(m.id)}"`, true]]
         : hosted(m) ? [['Edit', `data-edit-plan="${esc(m.post.pid)}"`]] : guestsItem(m) })}
     </div>`;
   };
@@ -2436,13 +2474,13 @@ async function viewPlans(v) {
   const waitCard = (m) => `
     <div class="card flat plan-card waiting" data-search-item>
       <span class="label warn">${m.waitlist_pos ? `Waitlist #${m.waitlist_pos}` : 'Waitlist'}</span>
-      ${eventCard(mailCard(m.post), { who: `${personAvatar(m.other)}<div>${contactName(m.other) ? `<b>Hosted by ${esc(contactName(m.other))}</b>` : ''}${guestsLine(m)}</div>`,
+      ${eventCard(mailCard(m.post), { who: `${personAvatar(m.host)}<div>${contactName(m.host) ? `<b>Hosted by ${esc(contactName(m.host))}</b>` : ''}${guestsLine(m)}</div>`,
         menu: [...guestsItem(m), ['Leave the waitlist', `data-leave-ch="${esc(m.ch)}"`, true]] })}
     </div>`;
   // The search matches what's on the cards: the plan, who's in it, and the newest message.
   v.innerHTML = `
     ${searchBoxHtml('Search plans')}
-    ${active.length || past.length ? `<p class="hint plans-hint">${Tap} a card to chat. In a chat, ${tap} one of your messages to edit or delete it.</p>` : ''}
+    ${active.length || past.length ? `<p class="hint plans-hint">${Tap} a card to chat with everyone in it. In a chat, ${tap} one of your messages to edit or delete it.</p>` : ''}
     <p class="note" data-search-none hidden></p>
     ${active.length ? `<section data-search-group><div class="section-title">Happening</div><div class="list">${active.map(card).join('')}</div></section>` : ''}
     ${waiting.length ? `<section data-search-group><div class="section-title">Waitlist</div>
@@ -2465,8 +2503,8 @@ async function viewPlans(v) {
   };
   v.querySelectorAll('[data-delete-plan]').forEach(b => b.onclick = async () => {
     if (!confirm('Delete this plan from Plans? Only you stop seeing it; nobody is told.')) return;
-    const ch = b.dataset.deletePlan;
-    try { await vault.update(api, (d) => { d.deletedPlans = [...new Set([...(d.deletedPlans || []), ch])]; }); toast('Deleted'); render(); }
+    const id = b.dataset.deletePlan;
+    try { await vault.update(api, (d) => { d.deletedPlans = [...new Set([...(d.deletedPlans || []), id])]; }); toast('Deleted'); render(); }
     catch (err) { toast(err.message); }
   });
   v.querySelectorAll('[data-edit-plan]').forEach(b => b.onclick = () => {
@@ -2484,8 +2522,9 @@ async function viewPlans(v) {
   });
 }
 
-// The chat for a match on an encrypted post: the channel's timeline (chat and what happened), and its actions as
-// messages on the channel. Re-checks for new mail every 5 seconds while open.
+// A plan's group chat: everyone in it chats together (see "Group chats" in public/posts.js), between lines for what
+// happened on my channels (an attendee sees their own; the host sees everyone's, with who). Its actions are messages
+// on those channels. Re-checks for new mail every 5 seconds while open.
 const mailSystemLine = (t, m) => ({
   promoted: "A spot opened up, so you're off the waitlist and in!",
   updated: `The post was updated: ${(t.changes || []).map(k => FIELD_LABELS[k] || k).join(', ') || 'details'}.${m.role === 'attendee' ? ' Please re-confirm you can still make it.' : ''}`,
@@ -2495,6 +2534,28 @@ const mailSystemLine = (t, m) => ({
   left: "Can't make it anymore, so dropped out.",
   cancelled: m.role === 'host' ? 'You cancelled this plan.' : 'The host cancelled this plan.',
 }[t.event]);
+// The same, for the host, about one person in it (nm): the host's own updates and cancelling show once, not per person.
+const hostSystemLine = (t, nm) => ({
+  promoted: `${nm} got a spot off the waitlist.`,
+  reconfirmed: `${nm} re-confirmed: still in.`,
+  guests: t.count ? `${nm} is now bringing ${t.count === 1 ? '1 guest' : `${t.count} guests`}.` : `${nm} isn't bringing any guests now.`,
+  'reconfirm-no': `${nm} can't make it after the change, so dropped out.`,
+  left: `${nm} can't make it anymore, so dropped out.`,
+}[t.event]);
+// What happened, as [{ at, key, text }] (key: for showing the host's own lines once).
+function planEvents(m) {
+  const out = [];
+  for (const r of m.requests) {
+    const nm = nameOrSomeone(r.hello.attendee?.guid);
+    for (const t of r.timeline) {
+      const own = m.role === 'host' && ['updated', 'cancelled'].includes(t.event);
+      const text = m.role === 'attendee' || own ? mailSystemLine(t, m) : hostSystemLine(t, nm);
+      if (text) out.push({ at: t.at, key: own ? `${t.event}:${t.v ?? ''}` : null, text: own && t.event === 'updated' ? text.replace('The post was updated', 'You updated the post') : text });
+    }
+  }
+  const seen = new Set();
+  return out.filter(e => !e.key || (!seen.has(e.key) && seen.add(e.key)));
+}
 
 // Cancel one of my posts: everyone who asked to join, is in, or is waitlisted gets a cancel on their channel (so their
 // Plans say it's cancelled), then the post is marked cancelled (so it leaves everyone's Discover).
@@ -2508,77 +2569,80 @@ async function cancelPost(pid) {
 
 async function viewChat(v, id) {
   await loadMail().catch(() => {});
-  const find = () => mailMatches(mailView()).find(x => x.id === id);
+  const find = () => mailPlans(mailView()).find(x => x.id === id);
   const m = find();
   if (!m || m.status === 'waitlisted') { state.chat = null; return viewPlans(v); }
-  const name = nameOrSomeone(m.other);
-  // Matching doesn't connect anyone: either side can invite the other, from what they said in their hello.
-  const theirHello = m.state.hello[m.role === 'host' ? 'attendee' : 'host'];
-  const canConnect = Boolean(m.other && theirHello?.chat && theirHello?.inbox && !isContact(m.other));
+  const me = state.me.guid, hostName = m.role === 'host' ? 'You' : nameOrSomeone(m.host);
+  const people = planPeople(m), others = people.filter(g => g !== me);
+  const inviteable = others.some(g => !isContact(g) && !isBlocked({ guid: g }) && reachOf(g));
+  const blocked = others.filter(g => isBlocked({ guid: g }));
+  const accepted = m.requests.filter(r => r.status === 'accepted');
   v.innerHTML = `
     <div class="chat">
       <div class="chat-head">
         <button class="back" aria-label="Back">←</button>
-        ${personAvatar(m.other)}
         <div class="grow" style="flex:1;min-width:0">
-          <b>${esc(name)}</b>
-          <div class="sub" style="color:var(--muted);font-size:.85rem">${esc(m.title)}${m.when_text ? ` · <button type="button" class="link cal-link" id="addCal" title="Add to your calendar">${esc(whenLabel(m.when_text, m.end_text))}</button>` : ''}${whereHtml(m) ? ' · ' + whereHtml(m) : ''}</div>
+          <b>${esc(m.title)}</b>
+          <div class="sub" style="color:var(--muted);font-size:.85rem">${m.role === 'host' ? 'You\'re hosting' : `Hosted by ${esc(hostName)}`}${m.when_text ? ` · <button type="button" class="link cal-link" id="addCal" title="Add to your calendar">${esc(whenLabel(m.when_text, m.end_text))}</button>` : ''}${whereHtml(m) ? ' · ' + whereHtml(m) : ''}</div>
         </div>
-        ${m.role === 'host' && m.status === 'accepted' ? `<button class="btn small" id="happened">Mark as done</button>
+        ${m.role === 'host' && accepted.length ? `<button class="btn small" id="happened">Mark as done</button>
           <button class="btn small" id="cancelPlan">Cancel plan</button>` : ''}
         ${m.role === 'attendee' && m.status === 'accepted' && !m.reconfirm ? `<button class="btn small" id="leave">Can't make it</button>` : ''}
       </div>
-      ${isBlocked({ guid: m.other }) ? `<div class="notice">You blocked ${esc(name)}, so their messages are hidden.
-        <button type="button" class="btn small" id="unblockChat">Unblock</button></div>`
-      : canConnect ? `<div class="notice connect-note">You're not connected.
-        <button type="button" class="link" id="connectChat">Invite them to connect</button></div>` : ''}
+      <div class="plan-people" aria-label="Who's in it">${people.map(g => `<div class="person">${personAvatar(g)}<small>${esc(g === me ? 'You' : contactName(g))}</small></div>`).join('')}</div>
+      ${inviteable ? `<p class="note connect-note">${Tap} someone's picture to invite them to connect.</p>` : ''}
+      ${blocked.length ? `<div class="notice">Messages from ${blocked.length === 1 ? 'someone you blocked are' : `${blocked.length} people you blocked are`} hidden.</div>` : ''}
       <div class="msgs" id="msgs"></div>
       ${m.status === 'accepted' && m.reconfirm && m.role === 'attendee' ? `
         <div class="reconfirm">
-          <div><b>${esc(name)} changed this post.</b> Can you still make it?</div>
+          <div><b>${esc(hostName)} changed this post.</b> Can you still make it?</div>
           <div class="btns">
             <button class="btn small" id="stillIn">I'm still in</button>
             <button class="btn small" id="cantGo">Can't make it</button>
           </div>
         </div>` : ''}
-      ${m.status === 'accepted' ? `
+      ${m.status === 'accepted' && m.group ? `
         <form class="composer" id="composer">
           <label class="sr-only" for="chatBody">Message</label>
           <input id="chatBody" name="body" placeholder="Say hi, sort out the details…" autocomplete="off" maxlength="2000" required>
           <button class="btn">Send</button>
-        </form>` : ''}
+        </form>`
+      : m.status === 'accepted' ? `<p class="note">The chat opens once ${m.role === 'host' ? 'it\'s set up. One moment' : `${esc(hostName)}'s app has set it up. Check back soon`}.</p>` : ''}
     </div>`;
   // Back to the list: the browser's Back when the list is the entry before this one, so both buttons agree.
   v.querySelector('.back').onclick = () => {
     if (history.state?.fromList) return history.back();
     state.chat = null; replaceScreen = true; render();
   };
-  v.querySelector('#connectChat')?.addEventListener('click', () => inviteToConnect({
-    reply: { chat: theirHello.chat, inbox: theirHello.inbox }, to: m.other, icon: m.other, about: `The person you matched with on <b>${esc(m.title)}</b>`,
-  }));
-  v.querySelector('#unblockChat')?.addEventListener('click', async () => {
-    try { await setBlocked({ guid: m.other }, false); toast(`Unblocked ${name}`); render(); } catch (err) { toast(err.message); }
-  });
   v.querySelector('#addCal')?.addEventListener('click', () => addToCalendar({ id: m.id, title: m.title, location: m.location, location_name: m.location_name, online: m.online, when_text: m.when_text, end_text: m.end_text }));
 
   const msgsEl = v.querySelector('#msgs');
   let drawn = '', editing = false;
-  // My messages can be edited or deleted (tap one) while we're matched or after it happened.
-  const editable = (x) => ['accepted', 'attended'].includes(x.status);
+  // My messages can be edited or deleted (tap one) while I'm in or after it happened.
+  const editable = (x) => ['accepted', 'attended'].includes(x.status) && x.group;
   const edited = (t) => t.edited ? '<span class="msg-edited">edited</span>' : '';
   function drawMsgs(x) {
     if (editing) return; // don't wipe a message being edited; the next poll catches up
-    const nm = esc(nameOrSomeone(x.other)), blocked = isBlocked({ guid: x.other });
-    const html = `<div class="msg sys">${x.role === 'attendee' ? `You asked to join and ${nm} said yes!` : `${nm} asked to join and you said yes!`}</div>` +
-      x.state.timeline.map(t => t.event === 'chat'
-        ? t.deleted ? `<div class="msg deleted${t.role === x.role ? ' mine' : ''}">Message deleted</div>`
-        : t.role === x.role
-          ? editable(x) && t.n ? `<div class="msg mine editable" role="button" tabindex="0" data-n="${t.n}" title="Edit or delete this message">${linkify(t.text)}${edited(t)}</div>`
-            : `<div class="msg mine">${linkify(t.text)}${edited(t)}</div>`
-          : blocked ? '<div class="msg hidden-msg">Message hidden</div>' : `<div class="msg">${linkify(clean(t.text))}${edited(t)}</div>`
-        : mailSystemLine(t, x) ? `<div class="msg sys notice">${esc(mailSystemLine(t, x))}</div>` : '').join('') +
+    const start = x.role === 'attendee' ? `You asked to join and ${esc(nameOrSomeone(x.host))} said yes!` : 'Everyone in your plan can chat here.';
+    const lines = [
+      ...planEvents(x).map(e => ({ at: e.at, html: `<div class="msg sys notice">${esc(e.text)}</div>` })),
+      ...x.chat.map((t, i) => {
+        const mine = t.guid === me, prev = x.chat[i - 1];
+        // Other people's messages say who sent them, once for a run of messages from the same person.
+        const from = mine || (prev && prev.guid === t.guid && !prev.deleted) ? ''
+          : `<div class="msg-from">${avatar(t.guid, 'tiny')}<span>${esc(nameOrSomeone(t.guid))}</span></div>`;
+        const html = t.deleted ? `<div class="msg deleted${mine ? ' mine' : ''}">Message deleted</div>`
+          : mine ? editable(x) ? `<div class="msg mine editable" role="button" tabindex="0" data-msg="${esc(t.id)}" title="Edit or delete this message">${linkify(t.text)}${edited(t)}</div>`
+              : `<div class="msg mine">${linkify(t.text)}${edited(t)}</div>`
+          : isBlocked({ guid: t.guid }) ? '<div class="msg hidden-msg">Message hidden</div>'
+          : `${from}<div class="msg">${linkify(clean(t.text))}${edited(t)}</div>`;
+        return { at: t.at, html };
+      }),
+    ].sort((a, b) => a.at - b.at);
+    const waiting = x.requests.filter(r => r.status === 'accepted' && r.reconfirm).map(r => nameOrSomeone(r.hello.attendee?.guid));
+    const html = `<div class="msg sys">${start}</div>` + lines.map(l => l.html).join('') +
       (x.status === 'attended' ? '<div class="msg sys">Marked as done. Hope it was fun!</div>'
-        : x.status === 'accepted' && x.reconfirm && x.role === 'host' ? `<div class="msg sys">Waiting for ${nm} to re-confirm</div>` : '');
+        : x.role === 'host' && waiting.length ? `<div class="msg sys">Waiting for ${esc(waiting.join(', '))} to re-confirm</div>` : '');
     // Open on screen counts as read (and clears the Plans badge, here and on my other devices).
     if (!document.hidden) markChatsRead([x])?.then(shellRefreshBadges);
     if (html === drawn) return;
@@ -2587,11 +2651,11 @@ async function viewChat(v, id) {
     window.scrollTo(0, document.body.scrollHeight);
   }
   drawMsgs(m);
-  // Editing one of my messages: it turns into a text box, and saving sends an edit that replaces its text for both of
-  // us. Delete, there, deletes it for both of us.
+  // Editing one of my messages: it turns into a text box, and saving sends an edit that replaces its text for
+  // everyone. Delete, there, deletes it for everyone.
   function startEdit(el) {
     if (editing) return;
-    const x = find(), t = x?.state.timeline.find(e => e.event === 'chat' && e.role === x.role && e.n === Number(el.dataset.n));
+    const x = find(), t = x?.chat.find(e => e.id === el.dataset.msg && e.guid === me);
     if (!t) return;
     editing = true;
     el.classList.add('editing'); el.removeAttribute('role'); el.removeAttribute('tabindex');
@@ -2604,15 +2668,15 @@ async function viewChat(v, id) {
     const done = () => { editing = false; drawn = ''; drawMsgs(find()); };
     el.querySelector('[data-cancel]').onclick = done;
     el.querySelector('[data-delete-msg]').onclick = async () => {
-      if (!confirm(`Delete this message? It's deleted for ${name} too.`)) return;
-      try { await loadMail().catch(() => {}); await sendOn(m.ch, { type: 'delete', of: t.n }); done(); }
+      if (!confirm("Delete this message? It's deleted for everyone in the chat.")) return;
+      try { await sendGroup(find().group, { type: 'delete', of: t.id }); done(); }
       catch (err) { toast(err.message); }
     };
     el.querySelector('form').onsubmit = async (e) => {
       e.preventDefault();
       const text = box.value.trim();
       if (!text || text === t.text) return done();
-      try { await loadMail().catch(() => {}); await sendOn(m.ch, { type: 'edit', of: t.n, text }); done(); }
+      try { await sendGroup(find().group, { type: 'edit', of: t.id, text }); done(); }
       catch (err) { toast(err.message); }
     };
   }
@@ -2621,8 +2685,9 @@ async function viewChat(v, id) {
     const el = e.target.closest?.('.msg.editable');
     if (el && e.target === el && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); startEdit(el); }
   });
-  // Anything that changes the buttons (a re-confirm request, the other side leaving, …) redraws the whole chat.
-  const shape = (x) => `${x?.status}|${x?.reconfirm}|${x?.other}`;
+  // Anything that changes the buttons or who's in it (a re-confirm request, someone leaving, the chat opening, …)
+  // redraws the whole chat.
+  const shape = (x) => `${x?.status}|${x?.reconfirm}|${x?.group?.secret}|${x && planPeople(x).join()}|${x?.requests.map(r => r.status).join()}`;
   const poll = setInterval(async () => {
     if (state.chat !== id || !document.body.contains(msgsEl)) return clearInterval(poll);
     await loadMail().catch(() => {});
@@ -2631,32 +2696,33 @@ async function viewChat(v, id) {
     drawMsgs(x);
   }, 5000);
 
-  const act = async (fields, done) => {
-    try { await sendOn(m.ch, fields); if (done) toast(done); shellRefreshBadges(); render(); }
+  const act = async (send, done) => {
+    try { await send(); if (done) toast(done); shellRefreshBadges(); render(); }
     catch (err) { toast(err.message); }
   };
   v.querySelector('#composer')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const input = e.target.body;
-    // Read first, so this message counts as coming after everything already here.
-    try { await loadMail().catch(() => {}); await sendOn(m.ch, { type: 'chat', text: input.value }); input.value = ''; drawMsgs(find()); }
+    try { await sendGroup(find()?.group || m.group, { type: 'chat', text: input.value }); input.value = ''; drawMsgs(find()); }
     catch (err) { toast(err.message); }
   });
-  v.querySelector('#stillIn')?.addEventListener('click', () => act({ type: 'reconfirm', yes: true }, `Told ${name} you're still in`));
+  v.querySelector('#stillIn')?.addEventListener('click', () => act(() => sendOn(m.ch, { type: 'reconfirm', yes: true }), `Told ${hostName} you're still in`));
   v.querySelector('#cantGo')?.addEventListener('click', () => {
-    if (confirm(`Drop out of “${m.title}”? ${name} will be told you can't make it.`)) act({ type: 'reconfirm', yes: false }, "You've dropped out");
+    if (confirm(`Drop out of “${m.title}”? ${hostName} will be told you can't make it.`)) act(() => sendOn(m.ch, { type: 'reconfirm', yes: false }), "You've dropped out");
   });
   v.querySelector('#leave')?.addEventListener('click', () => {
-    if (confirm(`Drop out of “${m.title}”? ${name} will be told, and your spot goes to the next person on the waitlist.`)) act({ type: 'leave' }, "You've dropped out");
+    if (confirm(`Drop out of “${m.title}”? ${hostName} will be told, and your spot goes to the next person on the waitlist.`)) act(() => sendOn(m.ch, { type: 'leave' }), "You've dropped out");
   });
+  // Marking it as done marks everyone still in it as having been there.
   v.querySelector('#happened')?.addEventListener('click', () => {
-    if (confirm(`Mark “${m.title}” as done with ${name}?`)) act({ type: 'happened' }, `Glad it went well! Thanks, ${name}.`);
+    if (!confirm(`Mark “${m.title}” as done for everyone in it?`)) return;
+    act(async () => { for (const r of accepted) await sendOn(r.id, { type: 'happened' }); }, 'Glad it went well!');
   });
-  // Cancelling the plan cancels the whole post, for everyone in it, not just this chat.
+  // Cancelling the plan cancels the whole post, for everyone in it.
   v.querySelector('#cancelPlan')?.addEventListener('click', async () => {
     const h = mailView()?.hosting.find(x => x.post.pid === m.post.pid);
-    const others = (h?.requests || []).filter(r => ['pending', 'waitlisted', 'accepted'].includes(r.status)).length;
-    if (!confirm(`Cancel “${m.title}”? ${others > 1 ? `Everyone who asked to join (${others} people) will be told` : `${name} will be told`}, and the post is removed.`)) return;
+    const n = (h?.requests || []).filter(r => ['pending', 'waitlisted', 'accepted'].includes(r.status)).length;
+    if (!confirm(`Cancel “${m.title}”? Everyone who asked to join (${n === 1 ? '1 person' : `${n} people`}) will be told, and the post is removed.`)) return;
     try { await cancelPost(m.post.pid); toast('Cancelled. Everyone in it has been told.'); shellRefreshBadges(); render(); }
     catch (err) { toast(err.message); }
   });

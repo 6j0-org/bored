@@ -22,7 +22,7 @@
 
 import * as env from './envelope.js';
 import { b64u, publicJwk, seal, openBytes, openText, newInboxToken, inboxIdOf } from './envelope.js';
-export { b64u, newInboxToken, inboxIdOf, channelOf, sealChannel, openChannel, openRecord, verify, helloText } from './envelope.js';
+export { b64u, newInboxToken, inboxIdOf, channelOf, sealChannel, openChannel, openRecord, verify, helloText, groupOf, openGroup, newGroupSecret } from './envelope.js';
 
 const subtle = crypto.subtle;
 const te = new TextEncoder(), td = new TextDecoder();
@@ -266,3 +266,5 @@ export const signRecord = (kind, obj) => env.signRecord(me(), kind, obj);
 // identify: true says who it's from (with a signature); otherwise the recipient can't tell.
 export const sealTo = (to, inboxId, msg, { identify = false } = {}) => env.sealTo(to, inboxId, msg, identify ? me() : null);
 export const openSealed = (body, inboxId) => env.openSealed(body, inboxId, me());
+// A group chat message, signed by me (see "group chats" in public/envelope.js).
+export const sealGroup = (secret, msg) => env.sealGroup(secret, keys.signKey, msg);

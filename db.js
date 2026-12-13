@@ -166,6 +166,22 @@ const MIGRATIONS = [
   // 6. Bored's own passkeys (AUTH_MODE=local) are gone: everyone signs in with a 6j0 ID (id_accounts). An
   // account that had only passkeys can't be signed in to any more.
   `DROP TABLE passkeys;`,
+  // 7. The public activity chart (server.js, "activity"). active_days: which days (UTC) each account used Bored, kept
+  // only for the past week, so "active users this week" counts each person once; erased with the account.
+  // activity_totals: how many accounts were active each day, with no accounts, kept for a year. Both are filled in
+  // from what the database already knew: sign-up days, session starts, and the day each session was last used.
+  `CREATE TABLE active_days (
+     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     day     TEXT NOT NULL,
+     PRIMARY KEY (user_id, day)
+   ) WITHOUT ROWID;
+   CREATE INDEX idx_active_days_day ON active_days(day);
+   CREATE TABLE activity_totals (day TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID;
+   INSERT OR IGNORE INTO active_days SELECT id, date(created_at) FROM users;
+   INSERT OR IGNORE INTO active_days SELECT user_id, date(created_at) FROM sessions;
+   INSERT OR IGNORE INTO active_days SELECT user_id, date(seen_at) FROM sessions WHERE seen_at IS NOT NULL;
+   INSERT OR IGNORE INTO active_days SELECT user_id, date(checked_at) FROM id_accounts WHERE checked_at IS NOT NULL;
+   INSERT INTO activity_totals SELECT day, COUNT(*) FROM active_days GROUP BY day;`,
 ];
 
 function migrate() {

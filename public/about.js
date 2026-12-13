@@ -119,3 +119,12 @@ try {
       : link.title ? `Join “${link.title}”` : 'Join the event';
   }
 } catch {}
+
+// Under the Alpha line: how many people used Bored in the past 7 days, linking to the activity chart (the same as in
+// the app, public/app.js). Hidden if it can't be loaded.
+fetch('/api/activity').then(r => r.ok ? r.json() : null).then(d => {
+  const note = document.getElementById('activityNote');
+  if (!d || !note) return;
+  note.querySelector('a').textContent = `${d.week} active user${d.week === 1 ? '' : 's'} this week`;
+  note.hidden = false;
+}).catch(() => {});

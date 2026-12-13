@@ -86,6 +86,7 @@ main { flex: 1; padding: 8px 16px 96px; display: flex; flex-direction: column; }
 /* "Alpha" under the board, on every screen, asking for feedback (the same on the About page, public/about.html). */
 .alpha-note { margin: 12px 0 0; text-align: center; font-size: .85rem; color: var(--muted); text-wrap: balance; }
 .alpha-note button.link { font-size: inherit; }
+.alpha-note.activity-note { margin-top: 2px; }
 .alpha-note button.link[aria-current="page"] { color: var(--text); text-decoration: none; cursor: default; }
 
 /* ---------- feedback (public/feedback.js) ---------- */

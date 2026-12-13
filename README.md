@@ -306,8 +306,10 @@ of. Everything else happens in the browser: filtering Discover, who's in, the wa
     the post, with no timestamps, so the table alone isn't a list of who reported what; but the server holds the key.
   - Not readable: private posts and who they're shared with, who asked to join anything, answers, matches,
     waitlists, attendance, chats, moderation settings, and who you've blocked.
-  - Also stored: accounts, sessions, push subscriptions, each account's encrypted vault, and invitation
-    connections (who connected with whom, in plaintext).
+  - Also stored: accounts, sessions, push subscriptions, each account's encrypted vault, invitation
+    connections (who connected with whom, in plaintext), and which days (UTC) each account used Bored this past week.
+    That's for the public activity page (`/activity`), which only shows totals: after a week, only each day's count
+    stays, kept for a year with no accounts.
 - **Names are private.** You see only the nicknames *you* gave people. Everyone's avatar is the
   [Jdenticon](https://jdenticon.com) of their GUID (for a public post's host you don't know, of their signing key),
   which follows a person across their posts.
@@ -377,6 +379,8 @@ See `TODO.md` for the full list of open security and privacy issues.
 - `db.js`: SQLite schema and migrations
 - `public/about.html`, `public/about.js`: the introduction page, at `/about`, with a
   swipeable deck of example posts
+- `public/activity.html`, `public/activity.js`: the activity page, at `/activity`: a year of days shaded by how
+  many people used Bored; the Alpha line in the app and on `/about` links to it
 - `public/examples.js`: the example posts, shared by that deck and the demo (`demo.js`)
 - `public/app.js`: single-page front-end (vanilla JS, swipe deck with pointer/touch/keyboard)
 - `public/secure.js`: 6j0 ID handoff, encrypted vault, and key storage

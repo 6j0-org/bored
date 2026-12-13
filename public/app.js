@@ -889,6 +889,20 @@ function badgeCounts() {
   };
 }
 
+// Under the Alpha line: how many people used Bored in the past 7 days, linking to the activity chart
+// (public/activity.html). Fetched once per load, after sign-in, so someone who just signed in counts; the line stays
+// hidden until it arrives, or if it can't.
+let activeThisWeek = null;
+const activeLine = (n) => `${n} active user${n === 1 ? '' : 's'} this week`;
+function loadActiveCount() {
+  fetch('/api/activity').then(r => r.ok ? r.json() : null).then(d => {
+    if (!d) return;
+    activeThisWeek = d.week;
+    const note = document.getElementById('activityNote');
+    if (note) { note.querySelector('a').textContent = activeLine(d.week); note.hidden = false; }
+  }).catch(() => {});
+}
+
 function shell(content) {
   const me = state.me, c = badgeCounts();
   const tabs = signedIn() ? TABS : []; // none on the sign-in and unlock page
@@ -900,6 +914,7 @@ function shell(content) {
       <a class="logo board wide" href="/about" title="About Bored">Bored?</a>
       <p class="alpha-note"><em>Alpha:</em> Bored is new and still changing.
         <button type="button" class="link" id="feedbackLink" ${state.tab === 'feedback' ? 'aria-current="page"' : ''}>Share what you think</button></p>
+      <p class="alpha-note activity-note" id="activityNote" ${activeThisWeek === null ? 'hidden' : ''}><a href="/activity">${activeLine(activeThisWeek)}</a></p>
       ${idUnsavedBanner()}
       <h1 class="page-title">${esc(title)}</h1>
     </header>
@@ -3846,6 +3861,7 @@ if (state.config.authMode === '6j0' && hasIdCallback()) {
     }
   }
 }
+loadActiveCount();
 
 // iOS Safari sometimes leaves fixed and sticky things (the tab bar, the chat's message box) floating where the top of
 // the keyboard was after the keyboard closes, with the page showing below them, until the next scroll. Scrolling a

@@ -85,6 +85,7 @@
     /* "Alpha" under the board, asking for feedback, the same as in the app (public/style.css). Its link opens the
        app's feedback page ("/?open=feedback"), which sends anyone not signed in to sign in first. */
     .alpha-note { margin: 12px 0 0; text-align: center; font-size: .85rem; color: var(--muted); text-wrap: balance; }
+    .alpha-note.activity-note { margin-top: 2px; }
     /* the board's wood brown and dark outline, lettered in National Park (same as the app's buttons, public/style.css) */
     .btn {
       display: inline-block; text-decoration: none; border: 1.5px solid var(--wood-edge, #472610); border-radius: 6px; padding: 12px 20px;
@@ -199,6 +200,7 @@
     <header class="bar">
       <span class="board" aria-label="Bored?">Bored?</span>
       <p class="alpha-note"><em>Alpha:</em> Bored is new and still changing. <a id="feedbackLink" href="/?open=feedback">Share what you think</a></p>
+      <p class="alpha-note activity-note" id="activityNote" hidden><a href="/activity"></a></p><!-- filled in by public/about.js -->
     </header>
 
     <div class="hero">

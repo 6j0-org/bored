@@ -450,10 +450,41 @@ route('POST', '/api/logout', async ({ req, res }) => {
   send(res, 200, { ok: true }, { 'Set-Cookie': 'sid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0' });
 }, { auth: false });
 
+// ---------- activity ----------
+// The public activity chart (public/activity.html): how many accounts used Bored each day (UTC), over the past year.
+// A signed-in request marks its account active today, at most one write per account per day. Which account was active
+// when (active_days, db.js) is kept only for ACTIVE_DAYS, for the count of people active this week; each day's total
+// (activity_totals) is kept for TOTAL_DAYS, with no accounts. Only totals are ever sent.
+const ACTIVE_DAYS = 8, TOTAL_DAYS = 371; // a week and today; 53 weeks, the chart's width
+const utcToday = () => new Date().toISOString().slice(0, 10);
+const markedActive = new Map(); // user id → the day last written
+function markActive(userId) {
+  const day = utcToday();
+  if (markedActive.get(userId) === day) return;
+  tx(() => {
+    if (q('INSERT OR IGNORE INTO active_days (user_id, day) VALUES (?, ?)').run(userId, day).changes)
+      q('INSERT INTO activity_totals (day, n) VALUES (?, 1) ON CONFLICT (day) DO UPDATE SET n = n + 1').run(day);
+  });
+  markedActive.set(userId, day);
+}
+function pruneActivity() {
+  q(`DELETE FROM active_days WHERE day < date('now', '-${ACTIVE_DAYS} days')`).run();
+  q(`DELETE FROM activity_totals WHERE day < date('now', '-${TOTAL_DAYS} days')`).run();
+  markedActive.clear();
+}
+pruneActivity();
+setInterval(pruneActivity, 24 * 60 * 60 * 1000).unref();
+
+route('GET', '/api/activity', async ({ res }) => {
+  const days = q(`SELECT day, n FROM activity_totals WHERE day >= date('now', '-${TOTAL_DAYS} days') ORDER BY day`).all();
+  const week = q(`SELECT COUNT(DISTINCT user_id) AS n FROM active_days WHERE day > date('now', '-7 days')`).get().n;
+  send(res, 200, { today: utcToday(), days: days.map(d => [d.day, d.n]), week });
+}, { auth: 'optional' }); // optional: a signed-in visit counts as using Bored today
+
 // ---------- deleting an account ----------
 // { confirm, inboxes } → everything this server holds for the account is erased, at once and for good: the users row
 // and everything that cascades from it (keys, the encrypted vault, sessions, public posts and the reports on
-// them, invitations, connections, connection requests, and push subscriptions), the mail in its main inbox, the
+// them, invitations, connections, connection requests, push subscriptions, and which days this week it was active; the daily totals stay), the mail in its main inbox, the
 // reports it filed, and its feedback posts and replies. confirm is the last 4 characters of the account's GUID (shown
 // at the bottom of Profile), so a stray request can't do it. inboxes are read tokens for the inboxes the account
 // writes to, which only its browser knows: its side of every channel (and its main inbox, which the server knows
@@ -471,6 +502,7 @@ function eraseAccount(user, inboxes = new Set()) {
     for (const { pid } of q('SELECT DISTINCT pid FROM post_reports').all()) delReport.run(pid, reporterOf(user, pid));
     q('DELETE FROM users WHERE id = ?').run(user.id);
   });
+  markedActive.delete(user.id);
   feedback.eraseUser(user.guid);
 }
 route('POST', '/api/account/delete', async ({ user, body, res }) => {
@@ -984,6 +1016,7 @@ const STATIC = {
   '/feedback.js': 'feedback.js', '/moderation.js': 'moderation.js',
   '/pii.js': 'pii.js', '/libphonenumber.js': 'libphonenumber.js',
   '/about': 'about.html', '/about.html': 'about.html', '/privacy': 'privacy.html', '/privacy.html': 'privacy.html', '/about.js': 'about.js', '/examples.js': 'examples.js',
+  '/activity': 'activity.html', '/activity.html': 'activity.html', '/activity.js': 'activity.js',
   '/sw.js': 'sw.js', '/theme.js': 'theme.js', '/manifest.webmanifest': 'manifest.webmanifest', '/icon.svg': 'icon.svg', '/board.webp': 'board.webp', '/board-surf.svg': 'board-surf.svg', '/board-planed.svg': 'board-planed.svg', '/boards.css': 'boards.css',
   // National Park, SIL OFL 1.1 (see public/fonts/NationalPark-OFL.txt)
   '/fonts/national-park-latin.woff2': 'fonts/national-park-latin.woff2', '/fonts/national-park-latin-ext.woff2': 'fonts/national-park-latin-ext.woff2',
@@ -1090,6 +1123,7 @@ const server = http.createServer(async (req, res) => {
           user = q('SELECT * FROM users WHERE id = ?').get(s.user_id) || null;
           // Renew a session last renewed over a day ago. A route that sets its own cookie (sign out) replaces this one.
           if (user && s.stale) { q("UPDATE sessions SET seen_at = datetime('now') WHERE token = ?").run(sid); res.setHeader('Set-Cookie', sessionCookie(sid)); }
+          if (user) markActive(user.id);
         }
         if (!user && r.auth !== 'optional') throw new HttpError(401, 'Please sign in');
       }

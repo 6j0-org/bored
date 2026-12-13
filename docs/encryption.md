@@ -383,6 +383,7 @@ anything.
 | Inbox, time, and size of each message | **Yes** | Main inboxes belong to known accounts; channel inboxes don't. |
 | IP addresses | **Yes**, in transit | Not stored by the app; a reverse proxy may log them. |
 | Accounts, sessions, push subscriptions | Yes | Bored stores no names, emails, or passwords. A 6j0 ID's ways to sign in stay on the ID server. |
+| Which days each account used Bored | **Yes**, for a week | For the activity page's count of people active this week. After that, only each day's total stays (for a year), with no accounts. Only totals are ever shown. |
 | The vault | No | Encrypted with the vault key. |
 | Invitation connections | **Yes** | Who connected with whom through an invitation link. Still plaintext (see `TODO.md`). |
 | Your location (distance filter) | No | Stays in the browser; Discover filters locally. |

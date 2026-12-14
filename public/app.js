@@ -342,6 +342,9 @@ const contactName = (guid) => (isContact(guid) ? displayName(guid) : '');
 const avatar = (key, cls = '') => key
   ? `<div class="avatar icon ${cls}">${identicon(key, 100)}</div>`
   : `<div class="avatar anon ${cls}" aria-hidden="true"></div>`;
+// Someone in one of my plans whose app hasn't told mine who they are yet (no hello): a plain silhouette.
+const unknownAvatar = (cls = '') => `<div class="avatar unknown ${cls}" role="img" aria-label="Waiting for them to check in" title="Waiting for their app to check in">
+  <svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="15" r="7"/><path d="M6 36c1.5-8 7-12 14-12s12.5 4 14 12z"/></svg></div>`;
 
 // The name I introduce myself with (Profile), offered as what new people should call me. Kept in my vault.
 const myName = () => (hasKeys() && vault.data.profile?.name) || '';
@@ -2421,6 +2424,10 @@ function planPeople(p) {
   const inIt = p.role === 'host' ? p.requests.filter(r => ['accepted', 'attended'].includes(r.status)).map(r => r.hello.attendee?.guid) : [];
   return [...new Set([p.host, state.me?.guid, ...(p.group?.members || []).map(x => x.guid), ...inIt].filter(Boolean))];
 }
+// As host: how many people I've said yes to whose app hasn't said hello yet (it does the next time it's opened), so I
+// don't know who they are. They're in the plan, but not in its group chat until it has.
+const planWaiting = (p) => p.role === 'host'
+  ? p.requests.filter(r => ['accepted', 'attended'].includes(r.status) && !r.hello.attendee?.guid).length : 0;
 // Who said a chat line: "You", the name I gave a contact, or "Someone".
 const speaker = (guid) => guid === state.me?.guid ? 'You' : nameOrSomeone(guid);
 const nameOrSomeone = (guid) => displayName(guid) || 'Someone';
@@ -2461,9 +2468,13 @@ async function viewPlans(v) {
       .map(r => `<small class="guests-shown">${esc(nameOrSomeone(r.hello.attendee?.guid))} is bringing ${esc(guestsText(r.guests))}</small>`).join('');
   // Everyone else in it (a few faces), who's hosting or how many are in, and the newest message.
   const who = (m) => {
-    const people = planPeople(m), others = people.filter(g => g !== state.me.guid), last = m.last;
-    return `${others.length ? `<div class="avatars">${others.slice(0, 4).map(g => personAvatar(g)).join('')}</div>` : ''}
-    <div><b>${m.role === 'attendee' ? `Hosted by ${esc(nameOrSomeone(m.host))}` : `${people.length} ${m.status === 'accepted' ? 'going' : 'in it'}, counting you`}</b>
+    const people = planPeople(m), others = people.filter(g => g !== state.me.guid), last = m.last, waiting = planWaiting(m);
+    // Up to four faces; past that, three and a "+N" for the rest (the chat shows everyone).
+    const all = [...others.map(g => personAvatar(g)), ...Array(waiting).fill(unknownAvatar())];
+    const faces = all.length > 4
+      ? [...all.slice(0, 3), `<div class="avatar more" role="img" aria-label="and ${all.length - 3} more">+${all.length - 3}</div>`] : all;
+    return `${faces.length ? `<div class="avatars">${faces.join('')}</div>` : ''}
+    <div><b>${m.role === 'attendee' ? `Hosted by ${esc(nameOrSomeone(m.host))}` : `${people.length + waiting} ${m.status === 'accepted' ? 'going' : 'in it'}, counting you`}</b>
       ${m.role === 'attendee' && people.length > 2 ? `<small>${people.length} ${m.status === 'accepted' ? 'going' : 'in it'}, counting you</small>` : ''}
       ${guestsLine(m)}
       ${last && !isBlocked({ guid: last.guid }) ? `<small>${esc(speaker(last.guid))}: ${esc(clean(last.text))}</small>` : ''}</div>`;
@@ -2588,7 +2599,7 @@ async function viewChat(v, id) {
   const m = find();
   if (!m || m.status === 'waitlisted') { state.chat = null; return viewPlans(v); }
   const me = state.me.guid, hostName = m.role === 'host' ? 'You' : nameOrSomeone(m.host);
-  const people = planPeople(m), others = people.filter(g => g !== me);
+  const people = planPeople(m), others = people.filter(g => g !== me), waiting = planWaiting(m);
   const inviteable = others.some(g => !isContact(g) && !isBlocked({ guid: g }) && reachOf(g));
   const blocked = others.filter(g => isBlocked({ guid: g }));
   const accepted = m.requests.filter(r => r.status === 'accepted');
@@ -2604,7 +2615,9 @@ async function viewChat(v, id) {
           <button class="btn small" id="cancelPlan">Cancel plan</button>` : ''}
         ${m.role === 'attendee' && m.status === 'accepted' && !m.reconfirm ? `<button class="btn small" id="leave">Can't make it</button>` : ''}
       </div>
-      <div class="plan-people" aria-label="Who's in it">${people.map(g => `<div class="person">${personAvatar(g)}<small>${esc(g === me ? 'You' : contactName(g))}</small></div>`).join('')}</div>
+      <div class="plan-people" aria-label="Who's in it">${people.map(g => `<div class="person">${personAvatar(g)}<small>${esc(g === me ? 'You' : contactName(g))}</small></div>`).join('')}${
+        Array(waiting).fill(`<div class="person">${unknownAvatar()}<small>Waiting</small></div>`).join('')}</div>
+      ${waiting ? `<p class="note waiting-note">${waiting === 1 ? "Someone you said yes to hasn't" : `${waiting} people you said yes to haven't`} opened the app since. They'll show up here and join the chat once they do.</p>` : ''}
       ${inviteable ? `<p class="note connect-note">${Tap} someone's picture to invite them to connect.</p>` : ''}
       ${blocked.length ? `<div class="notice">Messages from ${blocked.length === 1 ? 'someone you blocked are' : `${blocked.length} people you blocked are`} hidden.</div>` : ''}
       <div class="msgs" id="msgs"></div>

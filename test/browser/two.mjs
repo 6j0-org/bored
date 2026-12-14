@@ -147,6 +147,7 @@ await A.send('Page.navigate', { url: BASE + '/?open=mail' });
 await A.until(`document.getElementById('msgs')?.innerText.includes('hi back')`, 20000);
 await A.ev(`document.querySelector('.back').click()`); await wait(1500);
 r.hostPlans = (await A.text()).slice(0, 400);
+assert.equal(await A.ev(`document.querySelectorAll('.plan-card .avatar.unknown').length`), 0, 'once the guest has said hello, no one is shown as waiting');
 // The host can edit the plan from its Plans card: Edit opens the post's form, filled in, with the re-confirm note.
 await A.ev(`document.querySelector('.plan-card [data-edit-plan]').click()`);
 await A.until(`document.querySelector('#sheetForm')`);

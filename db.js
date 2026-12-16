@@ -182,6 +182,11 @@ const MIGRATIONS = [
    INSERT OR IGNORE INTO active_days SELECT user_id, date(seen_at) FROM sessions WHERE seen_at IS NOT NULL;
    INSERT OR IGNORE INTO active_days SELECT user_id, date(checked_at) FROM id_accounts WHERE checked_at IS NOT NULL;
    INSERT INTO activity_totals SELECT day, COUNT(*) FROM active_days GROUP BY day;`,
+  // 8. Which cryptographic suite made each piece of mail and each public post (public/suites.js), so a suite can be
+  // retired by deleting what it made (docs/crypto-migration.md). Everything so far is suite 1 (P-256).
+  `ALTER TABLE mail ADD COLUMN suite INTEGER NOT NULL DEFAULT 1;
+   ALTER TABLE public_posts ADD COLUMN suite INTEGER NOT NULL DEFAULT 1;
+   CREATE INDEX idx_mail_suite ON mail(suite);`,
 ];
 
 function migrate() {

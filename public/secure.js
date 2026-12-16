@@ -4,12 +4,14 @@
 // - The 6j0.org ID server hands the page this app's 32-byte *app key* (see the handoff below). HKDF turns it
 //   into a key-encryption key that wraps the account's random 256-bit *vault key*. The server stores the wrapped
 //   copy and never sees the app key or the vault key.
-// - The vault key encrypts the *vault* (contacts, your posts, and your requests to join; see below) and your ECDH
-//   P-256 *chat private key*. Your chat public key is stored in the clear so people can seal mail to you.
-// - After sign-in the vault key and chat key are kept in IndexedDB as non-extractable CryptoKeys, so a page
-//   reload doesn't need the ID server again. Signing out deletes them.
-// - Each account also has an ECDSA P-256 *signing key*, encrypted with the vault key like the chat key, which signs
-//   public posts and tells people who sent a message when that should be known.
+// - The vault key encrypts the *vault* (contacts, your posts, and your requests to join; see below) and your *chat
+//   private key*. Your chat public key is stored in the clear so people can seal mail to you.
+// - After sign-in the vault key and chat key are kept in IndexedDB (non-extractable where the suite allows it), so a
+//   page reload doesn't need the ID server again. Signing out deletes them.
+// - Each account also has a *signing key*, encrypted with the vault key like the chat key, which signs public posts
+//   and tells people who sent a message when that should be known.
+// - Which algorithms the chat and signing keys use depends on their suite (public/suites.js): suite 1 is ECDH and
+//   ECDSA P-256.
 //
 // Every encrypted value is "iv.ciphertext" in base64url (12-byte IV, AES-GCM).
 //
@@ -21,7 +23,8 @@
 //   to join opens one; everything after it about that request goes over it, to two inboxes worked out from it.
 
 import * as env from './envelope.js';
-import { b64u, publicJwk, seal, openBytes, openText, newInboxToken, inboxIdOf } from './envelope.js';
+import { b64u, cleanKey, seal, openBytes, openText, newInboxToken, inboxIdOf } from './envelope.js';
+import { handle, newChatKey, loadChatKey, newSignKey, loadSignKey } from './suites.js';
 export { b64u, newInboxToken, inboxIdOf, channelOf, sealChannel, openChannel, openRecord, verify, helloText, groupOf, openGroup, newGroupSecret } from './envelope.js';
 
 const subtle = crypto.subtle;
@@ -53,8 +56,9 @@ async function idbDo(mode, fn) {
   });
 }
 
-// { guid, vaultKey, chatKey, chatPub, signKey, signPub, inboxId }: the private keys are non-extractable CryptoKeys,
-// the public ones JWKs ({ kty, crv, x, y }). signKey, signPub, and inboxId are filled in by ensureKeys().
+// { guid, vaultKey, chatKey, chatPub, signKey, signPub, inboxId }: vaultKey is a non-extractable CryptoKey, chatKey
+// and signKey private key handles (public/suites.js), chatPub and signPub public keys. signKey, signPub, and inboxId
+// are filled in by ensureKeys().
 let keys = null;
 const saveKeys = async () => { try { await idbDo('readwrite', s => s.put(keys, 'session')); } catch {} };
 
@@ -62,6 +66,8 @@ export async function loadKeys(guid) {
   try {
     const k = await idbDo('readonly', s => s.get('session'));
     keys = k && k.guid === guid ? k : null;
+    // Sessions saved before suites hold bare suite 1 CryptoKeys.
+    if (keys) { keys.chatKey = handle(keys.chatKey); if (keys.signKey) keys.signKey = handle(keys.signKey); }
   } catch { keys = null; }
   return Boolean(keys);
 }
@@ -74,9 +80,8 @@ export async function clearKeys() {
 async function installKeys(guid, kek, wrappedKey, chatPrivkey) {
   const raw = await openBytes(kek, wrappedKey);
   const vaultKey = await subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
-  const jwk = JSON.parse(await openText(vaultKey, chatPrivkey));
-  const chatKey = await subtle.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
-  keys = { guid, vaultKey, chatKey, chatPub: publicJwk(jwk) };
+  const { key, pub } = await loadChatKey(await openText(vaultKey, chatPrivkey));
+  keys = { guid, vaultKey, chatKey: key, chatPub: pub };
   await saveKeys();
 }
 
@@ -87,19 +92,16 @@ async function installKeys(guid, kek, wrappedKey, chatPrivkey) {
 async function registerAccount(api, path, kek, extra) {
   const raw = crypto.getRandomValues(new Uint8Array(32));
   const vaultKey = await subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
-  const pair = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
-  const { kty, crv, x, y } = await subtle.exportKey('jwk', pair.publicKey);
+  const chat = await newChatKey();
   const res = await api(path, { method: 'POST', body: {
     ...extra,
     wrappedKey: await seal(kek, raw),
-    chatPubkey: { kty, crv, x, y },
-    chatPrivkey: await seal(vaultKey, JSON.stringify(await subtle.exportKey('jwk', pair.privateKey))),
+    chatPubkey: chat.pub,
+    chatPrivkey: await seal(vaultKey, chat.secret),
     vault: await seal(vaultKey, JSON.stringify(emptyVault())),
   } });
   raw.fill(0);
-  const chatKey = await subtle.importKey('jwk', await subtle.exportKey('jwk', pair.privateKey),
-    { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
-  keys = { guid: res.user.guid, vaultKey, chatKey, chatPub: { kty, crv, x, y } };
+  keys = { guid: res.user.guid, vaultKey, chatKey: chat.key, chatPub: chat.pub };
   await saveKeys();
   return res;
 }
@@ -107,7 +109,6 @@ async function registerAccount(api, path, kek, extra) {
 // After any sign-in or reload, once the vault is loaded: make sure this browser has the signing key, its own chat
 // public key, and a main inbox. Accounts made before these existed get them here, once: the server keeps the first
 // signing key and inbox any device uploads, and the vault keeps the first inbox token.
-const ECDSA = { name: 'ECDSA', namedCurve: 'P-256' };
 export async function ensureKeys(api) {
   if (keys.chatPub && keys.signKey && keys.inboxId && vault.data.inbox) return;
   let mine = await api('/api/me/keys');
@@ -117,16 +118,13 @@ export async function ensureKeys(api) {
     mine = await api('/api/me/keys');
   };
   if (!mine.signPrivkey) {
-    const pair = await subtle.generateKey(ECDSA, true, ['sign', 'verify']);
-    await put({
-      signPubkey: publicJwk(await subtle.exportKey('jwk', pair.publicKey)),
-      signPrivkey: await seal(keys.vaultKey, JSON.stringify(await subtle.exportKey('jwk', pair.privateKey))),
-    });
+    const k = await newSignKey();
+    await put({ signPubkey: k.pub, signPrivkey: await seal(keys.vaultKey, k.secret) });
   }
-  const jwk = JSON.parse(await openText(keys.vaultKey, mine.signPrivkey));
-  keys.signKey = await subtle.importKey('jwk', jwk, ECDSA, false, ['sign']);
-  keys.signPub = publicJwk(jwk);
-  keys.chatPub ||= publicJwk(mine.chatPubkey);
+  const { key, pub } = await loadSignKey(await openText(keys.vaultKey, mine.signPrivkey));
+  keys.signKey = key;
+  keys.signPub = pub;
+  keys.chatPub ||= cleanKey(mine.chatPubkey);
 
   // The token goes into the vault before its ID goes to the server, so it can't be lost in between.
   if (!vault.data.inbox) await vault.update(api, (d) => { d.inbox ||= newInboxToken(); });
@@ -147,6 +145,8 @@ export async function ensureKeys(api) {
 //    #id_token=<signed token>&epk=<its public key>&key=<iv.ciphertext>&state=<nonce>.
 // 3. finishIdSignIn: check the nonce, decrypt the app key, have the server verify the token, then unlock the vault
 //    (or create the account on first visit). The fragment never reaches any server.
+// The handoff key is P-256 whatever the account's suite: the ID server and the other 6j0.org apps would have to change
+// with it (see "Later phases" in docs/crypto-migration.md).
 const kekFromAppKey = (appKey) => hkdfKey(appKey, 'bored', 'vault-kek-6j0-v1');
 const PENDING_MAX_AGE_MS = 10 * 60 * 1000;
 

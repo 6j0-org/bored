@@ -1,5 +1,6 @@
 // RFC 9180 appendix A.3.1: DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AES-128-GCM, base mode.
-import { setupS, setupR, sealBase, openBase } from '../../public/hpke.js';
+import { HPKE_P256 } from '../../public/hpke.js';
+const { setupS, setupR, sealBase, openBase } = HPKE_P256;
 import assert from 'node:assert/strict';
 const subtle = crypto.subtle;
 const hex = (h) => Uint8Array.from(h.match(/../g) || [], b => parseInt(b, 16));

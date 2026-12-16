@@ -4,9 +4,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { readFile, stat } from 'node:fs/promises';
 import { brotliCompressSync, gzipSync, constants as zlibConstants } from 'node:zlib';
-import { createHash, createHmac, createPublicKey, randomBytes, randomUUID, verify as verifySignature } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { verifyIdToken, verifyDeletionToken, IdTokenError } from './idtoken.js';
 import { postFields } from './public/postfields.js';
+import { WRITE, READ, suiteOfKey, checkKey, sameKey, unlabel } from './public/suites.js';
+import { verify as verifySigned } from './public/envelope.js';
 import { REPORT_REASONS as MODERATION_REASONS } from './public/moderation.js';
 import { vapidPublicKey, validEndpoint, sendPush } from './push.js';
 import { db, DEMO } from './db.js';
@@ -83,15 +85,19 @@ function publicUser(u) {
   return { guid: u.guid };
 }
 
-// Encrypted values from the browser look like "iv.ciphertext" in base64url. The server never decrypts them.
+// Encrypted values from the browser look like "iv.ciphertext" in base64url, labeled with their suite unless it's
+// suite 1 ("<suite>.iv.ciphertext"; see public/suites.js). The server never decrypts them.
 function sealed(v, field, max = MAX_SEALED) {
-  if (typeof v !== 'string' || v.length > max || !/^[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/.test(v)) throw new HttpError(400, `Bad ${field}`);
+  if (typeof v !== 'string' || v.length > max) throw new HttpError(400, `Bad ${field}`);
+  const { suite, rest } = unlabel(v);
+  if (!READ.has(suite) || !/^[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/.test(rest)) throw new HttpError(400, `Bad ${field}`);
   return v;
 }
-function chatPubkey(v, field = 'chat key') {
-  if (!v || v.kty !== 'EC' || v.crv !== 'P-256' || typeof v.x !== 'string' || typeof v.y !== 'string' || v.d) throw new HttpError(400, `Bad ${field}`);
-  try { createPublicKey({ key: { kty: 'EC', crv: 'P-256', x: v.x, y: v.y }, format: 'jwk' }); } catch { throw new HttpError(400, `Bad ${field}`); }
-  return JSON.stringify({ kty: 'EC', crv: 'P-256', x: v.x, y: v.y });
+// An account's own new public key (chat or signing): a valid key from the suite new keys are made with. As JSON.
+async function publicKeyField(v, field = 'chat key') {
+  const key = suiteOfKey(v) === WRITE ? await checkKey(v) : null;
+  if (!key) throw new HttpError(400, `Bad ${field}`);
+  return JSON.stringify(key);
 }
 // An inbox ID or read token: 32 bytes in base64url.
 function inboxField(v, field = 'inbox') {
@@ -100,12 +106,10 @@ function inboxField(v, field = 'inbox') {
 }
 const inboxIdOf = (token) => createHash('sha256').update(token).digest('base64url');
 
-// Check a signature made by public/secure.js sign(): ECDSA P-256, SHA-256, r || s, over "bored-v1 <kind>\n<text>".
-function signedBy(jwkJson, kind, text, sig) {
-  try {
-    const key = createPublicKey({ key: JSON.parse(jwkJson), format: 'jwk' });
-    return verifySignature('sha256', Buffer.from(`bored-v1 ${kind}\n${text}`), { key, dsaEncoding: 'ieee-p1363' }, Buffer.from(String(sig), 'base64url'));
-  } catch { return false; }
+// Check a signature made by public/secure.js sign(), with the same code the browser uses (public/envelope.js verify),
+// for the key's suite.
+async function signedBy(keyJson, kind, text, sig) {
+  try { return await verifySigned(JSON.parse(keyJson), kind, text, sig); } catch { return false; }
 }
 
 
@@ -395,7 +399,7 @@ route('POST', '/api/id/register', async ({ body, res }) => {
   try { data = takeChallenge(String(body.setup || ''), 'id-setup'); } catch (e) { throw new HttpError(400, e.message); }
   const fields = {
     wrapped: sealed(body.wrappedKey, 'wrapped key'),
-    pub: chatPubkey(body.chatPubkey),
+    pub: await publicKeyField(body.chatPubkey),
     priv: sealed(body.chatPrivkey, 'chat key'),
     vault: sealed(body.vault, 'vault'),
   };
@@ -418,7 +422,7 @@ route('POST', '/api/id/register', async ({ body, res }) => {
 // fill the account with demo posts, requests, plans, and chats (see demo.js).
 const MAX_DEMO_VISITORS = 5000;
 route('POST', '/api/demo/register', async ({ body, res }) => {
-  const fields = { pub: chatPubkey(body.chatPubkey), priv: sealed(body.chatPrivkey, 'chat key'), vault: sealed(body.vault, 'vault') };
+  const fields = { pub: await publicKeyField(body.chatPubkey), priv: sealed(body.chatPrivkey, 'chat key'), vault: sealed(body.vault, 'vault') };
   if (q('SELECT COUNT(*) n FROM users').get().n > MAX_DEMO_VISITORS) throw new HttpError(503, 'The demo is full right now. Please try again later.');
   const userId = Number(q('INSERT INTO users (guid, chat_pubkey, chat_privkey, vault) VALUES (?, ?, ?, ?)')
     .run(randomUUID(), fields.pub, fields.priv, fields.vault).lastInsertRowid);
@@ -561,7 +565,7 @@ route('GET', '/api/me/keys', async ({ user, res }) => {
 // Set my signing key and main inbox, once each: 409 if they're already set (another device was first).
 route('PUT', '/api/me/keys', async ({ user, body, res }) => {
   if (body.signPubkey !== undefined) {
-    const pub = chatPubkey(body.signPubkey, 'signing key'), priv = sealed(body.signPrivkey, 'signing key');
+    const pub = await publicKeyField(body.signPubkey, 'signing key'), priv = sealed(body.signPrivkey, 'signing key');
     if (!q('UPDATE users SET sign_pubkey = ?, sign_privkey = ? WHERE id = ? AND sign_pubkey IS NULL').run(pub, priv, user.id).changes)
       throw new HttpError(409, 'This account already has a signing key');
   }
@@ -603,11 +607,13 @@ route('POST', '/api/mail', async ({ user, body, res }) => {
   const items = (body.batch !== undefined ? (Array.isArray(body.batch) ? body.batch : []) : [body]).map(m => {
     const b = m?.body;
     if (typeof b !== 'string' || b.length > MAX_MAIL || !/^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$/.test(b)) throw new HttpError(400, 'Bad mail');
-    return { inbox: inboxField(m.inbox), body: b };
+    const { suite } = unlabel(b); // suite 1 when there's no label (see public/suites.js)
+    if (!READ.has(suite)) throw new HttpError(400, 'That mail is from a version of Bored this server no longer takes');
+    return { inbox: inboxField(m.inbox), body: b, suite };
   });
   if (!items.length || items.length > MAX_BATCH) throw new HttpError(400, `Send 1 to ${MAX_BATCH} messages at a time`);
   for (const m of items) { countMail(String(user.id), MAIL_PER_HOUR); countMail(`${user.id}:${m.inbox}`, MAIL_PER_INBOX_HOUR); }
-  const ids = tx(() => items.map(m => Number(q('INSERT INTO mail (inbox, body) VALUES (?, ?)').run(m.inbox, m.body).lastInsertRowid)));
+  const ids = tx(() => items.map(m => Number(q('INSERT INTO mail (inbox, body, suite) VALUES (?, ?, ?)').run(m.inbox, m.body, m.suite).lastInsertRowid)));
   // Demo mode: the demo people answer before this returns, so the sender sees their replies on its next read.
   if (DEMO) await demoBot(items).catch(e => console.warn('demo bot:', e));
   for (const inbox of new Set(items.map(m => m.inbox))) {
@@ -642,7 +648,7 @@ route('POST', '/api/mail/read', async ({ body, res }) => {
 const MAX_PUBLIC_POST = 16 * 1024, PUBLIC_PER_HOUR = 120, PUBLIC_PAGE = 1000, MAX_PUBLIC_PIDS = 500;
 const PID_RE = /^[A-Za-z0-9_-]{16,43}$/;
 const POST_STATUSES = ['open', 'full', 'past', 'cancelled'];
-const sameJwk = (json, jwk) => { try { const k = JSON.parse(json); return k.x === jwk?.x && k.y === jwk?.y; } catch { return false; } };
+const sameJwk = (json, key) => { try { return sameKey(JSON.parse(json), key); } catch { return false; } };
 
 // Publish or update one of my public posts: { record }. The record must be signed with my signing key, say it's
 // public, have a newer version than the one stored, and send requests to join to my own inbox and chat key. Its
@@ -652,7 +658,7 @@ route('PUT', '/api/public', async ({ user, body, res }) => {
   if (!user.sign_pubkey || !user.inbox_id) throw new HttpError(400, 'Open Bored again to finish setting up encryption first');
   if (!record || typeof record.body !== 'string' || record.body.length > MAX_PUBLIC_POST || typeof record.sig !== 'string')
     throw new HttpError(400, 'Bad post');
-  if (!sameJwk(user.sign_pubkey, record.signer) || !signedBy(user.sign_pubkey, 'post', record.body, record.sig))
+  if (!sameJwk(user.sign_pubkey, record.signer) || !(await signedBy(user.sign_pubkey, 'post', record.body, record.sig)))
     throw new HttpError(400, "That post isn't signed with your key");
   let post;
   try { post = JSON.parse(record.body); } catch { throw new HttpError(400, 'Bad post'); }
@@ -670,10 +676,11 @@ route('PUT', '/api/public', async ({ user, body, res }) => {
     if (cur && cur.host_id !== user.id) throw new HttpError(409, 'That post ID is taken');
     if (cur && cur.v >= post.v) throw new HttpError(409, 'A newer version of this post is already published');
     const seq = q('SELECT COALESCE(MAX(seq), 0) + 1 n FROM public_posts').get().n;
-    q(`INSERT INTO public_posts (pid, host_id, v, body, live, seq, first_seq) VALUES (?, ?, ?, ?, ?, ?, ?)
+    q(`INSERT INTO public_posts (pid, host_id, v, body, live, seq, first_seq, suite) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (pid) DO UPDATE SET v = excluded.v, body = excluded.body, live = excluded.live, seq = excluded.seq,
-         updated_at = datetime('now')`)
-      .run(post.pid, user.id, post.v, JSON.stringify({ body: record.body, sig: record.sig, signer: record.signer }), live, seq, seq);
+         suite = excluded.suite, updated_at = datetime('now')`)
+      .run(post.pid, user.id, post.v, JSON.stringify({ body: record.body, sig: record.sig, signer: record.signer }), live, seq, seq,
+        suiteOfKey(record.signer));
   });
   send(res, 200, { ok: true });
 });
@@ -1012,7 +1019,7 @@ route('PUT', '/api/me/discover-news', async ({ user, body, res }) => {
 // ---------- server ----------
 
 const STATIC = {
-  '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/secure.js': 'secure.js', '/hpke.js': 'hpke.js', '/envelope.js': 'envelope.js', '/posts.js': 'posts.js', '/mail.js': 'mail.js', '/postfields.js': 'postfields.js', '/style.css': 'style.css', '/location.js': 'location.js', '/when.js': 'when.js', '/cost.js': 'cost.js', '/ics.js': 'ics.js', '/pointer.js': 'pointer.js', '/html.js': 'html.js', '/instagram.js': 'instagram.js',
+  '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/secure.js': 'secure.js', '/hpke.js': 'hpke.js', '/suites.js': 'suites.js', '/envelope.js': 'envelope.js', '/posts.js': 'posts.js', '/mail.js': 'mail.js', '/postfields.js': 'postfields.js', '/style.css': 'style.css', '/location.js': 'location.js', '/when.js': 'when.js', '/cost.js': 'cost.js', '/ics.js': 'ics.js', '/pointer.js': 'pointer.js', '/html.js': 'html.js', '/instagram.js': 'instagram.js',
   '/feedback.js': 'feedback.js', '/moderation.js': 'moderation.js',
   '/pii.js': 'pii.js', '/libphonenumber.js': 'libphonenumber.js',
   '/about': 'about.html', '/about.html': 'about.html', '/privacy': 'privacy.html', '/privacy.html': 'privacy.html', '/about.js': 'about.js', '/examples.js': 'examples.js',

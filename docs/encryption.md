@@ -113,6 +113,11 @@ Why these choices:
 - **P-256 everywhere.** It's the one curve every WebCrypto implementation supports for both ECDH and ECDSA with
   non-extractable private keys. That rules out secp256k1 (Nostr's curve), which WebCrypto doesn't have at all, and
   avoided depending on X25519 and Ed25519, whose WebCrypto support arrived later and unevenly.
+- **Suites.** Which algorithms a key, signature, or piece of mail uses is set by its numbered *suite*
+  (`public/suites.js`): suite 1 is everything above. Keys from a later suite say so (`{ s, pk }`), and mail and
+  encrypted values from one start with its number (`2.…`); anything unlabeled is suite 1. The registry says which
+  suites are read and which one new things are made with, so the algorithms can be replaced without another format
+  change. P-256 is being replaced this way: see [crypto-migration.md](crypto-migration.md).
 - **Separate keys for encrypting and signing.** Using one key for both is a classic mistake; two keys keep each one
   doing one job.
 - **Contacts' keys are pinned on first use.** The first time the app needs a contact's keys it asks the server

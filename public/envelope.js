@@ -2,11 +2,12 @@
 // so the browser (public/secure.js binds them to the signed-in account) and the demo bot (demo.js, one identity per
 // demo account) use the same code. Runs unchanged in browsers and in Node 24.
 //
-// An identity is { guid, chat, sign, inbox, chatKey, signKey }: public keys as JWKs ({ kty, crv, x, y }), the main
-// inbox ID, and the private keys as CryptoKeys (ECDH and ECDSA P-256; they can be non-extractable).
+// An identity is { guid, chat, sign, inbox, chatKey, signKey }: public keys, the main inbox ID, and the private keys
+// as handles. Which algorithms a key uses depends on its suite (public/suites.js); everything here asks the suite.
 //
-// - Signature: ECDSA P-256 with SHA-256 over "bored-v1 <kind>\n<text>", so a signature for one kind of thing can't
-//   be passed off as another. The 64-byte r || s form WebCrypto uses, in base64url.
+// - Signature: by the signing key's suite, over "<tag> <kind>\n<text>" (the tag is the suite's, "bored-v1" for
+//   suite 1), so a signature for one kind of thing can't be passed off as another, or for another suite. In base64url.
+//   Suite 1: ECDSA P-256 with SHA-256, the 64-byte r || s form WebCrypto uses.
 // - Signed record (public posts, and private posts inside shares): { body: JSON text, sig, signer }.
 // - Sealed envelope: HPKE (RFC 9180, public/hpke.js) to the recipient's chat key, the way Nostr's gift wrap works:
 //   HPKE's one-time key hides the sender, and a sender who wants to be known signs the message inside, together with
@@ -14,7 +15,8 @@
 // - Channel: every sealed envelope also gives sender and recipient a shared secret (HPKE's secret export). A request
 //   to join opens one; everything after it about that request goes over it, to two inboxes worked out from it.
 
-import { setupS, setupR, importPublicKey } from './hpke.js';
+import { SUITES, READ, suiteFor, cleanKey, keyId, sameKey, handle, unlabel, label, sign as signBytes, verify as verifyBytes } from './suites.js';
+export { cleanKey, keyId, sameKey } from './suites.js';
 
 const subtle = globalThis.crypto.subtle;
 const te = new TextEncoder(), td = new TextDecoder();
@@ -30,40 +32,43 @@ export const b64u = {
     return Uint8Array.from(s, c => c.charCodeAt(0));
   },
 };
-export const publicJwk = ({ x, y }) => ({ kty: 'EC', crv: 'P-256', x, y });
 
 // ---------- AES-GCM: "iv.ciphertext" in base64url ----------
+// Symmetric encryption is the same in every suite so far, so what this writes has no label (suite 1). What it reads
+// may have one, from a suite READ has.
 export async function seal(key, bytesOrString) {
   const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
   const data = typeof bytesOrString === 'string' ? te.encode(bytesOrString) : bytesOrString;
   return `${b64u.enc(iv)}.${b64u.enc(await subtle.encrypt({ name: 'AES-GCM', iv }, key, data))}`;
 }
 export async function openBytes(key, sealedStr) {
-  const [iv, ct] = String(sealedStr).split('.');
+  const { suite, rest } = unlabel(sealedStr);
+  if (!READ.has(suite)) throw new Error('Encrypted with a version of Bored this page can no longer read');
+  const [iv, ct] = rest.split('.');
   return new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv: b64u.dec(iv) }, key, b64u.dec(ct)));
 }
 export const openText = async (key, s) => td.decode(await openBytes(key, s));
 
 // ---------- signatures and signed records ----------
-const ECDSA = { name: 'ECDSA', namedCurve: 'P-256' };
-const signedBytes = (kind, text) => te.encode(`bored-v1 ${kind}\n${text}`);
+const signedBytes = (suite, kind, text) => te.encode(`${suite.tag} ${kind}\n${text}`);
 export async function sign(signKey, kind, text) {
-  return b64u.enc(await subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, signKey, signedBytes(kind, text)));
+  const key = handle(signKey);
+  return b64u.enc(await signBytes(key, signedBytes(SUITES[key.s], kind, text)));
 }
-export async function verify(signerJwk, kind, text, sig) {
-  try {
-    const key = await subtle.importKey('jwk', publicJwk(signerJwk), ECDSA, false, ['verify']);
-    return await subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, b64u.dec(sig), signedBytes(kind, text));
-  } catch { return false; }
+// Whether sig is signer's signature over text, for this kind. False for a key from a suite this code doesn't read.
+export async function verify(signer, kind, text, sig) {
+  const suite = suiteFor(signer);
+  if (!suite || typeof sig !== 'string') return false;
+  try { return await verifyBytes(signer, signedBytes(suite, kind, text), b64u.dec(sig)); } catch { return false; }
 }
 export async function signRecord(id, kind, obj) {
   const body = JSON.stringify(obj);
-  return { body, sig: await sign(id.signKey, kind, body), signer: publicJwk(id.sign) };
+  return { body, sig: await sign(id.signKey, kind, body), signer: cleanKey(id.sign) };
 }
 // The record's object if the signature is good (and, given expectedSigner, made by that key), otherwise null.
 export async function openRecord(kind, record, expectedSigner) {
   if (!record || typeof record.body !== 'string') return null;
-  if (expectedSigner && (expectedSigner.x !== record.signer?.x || expectedSigner.y !== record.signer?.y)) return null;
+  if (expectedSigner && !sameKey(expectedSigner, record.signer)) return null;
   if (!(await verify(record.signer, kind, record.body, record.sig))) return null;
   try { return JSON.parse(record.body); } catch { return null; }
 }
@@ -76,22 +81,26 @@ export const newInboxToken = () => b64u.enc(globalThis.crypto.getRandomValues(ne
 export const inboxIdOf = async (token) => b64u.enc(await subtle.digest('SHA-256', te.encode(token)));
 
 // ---------- sealed envelopes ----------
-const SEAL_INFO = 'bored-v1 seal', CHANNEL_EXPORT = 'bored-v1 channel';
-const senderText = (msgText, to) => `${to.x}.${to.y}\n${msgText}`;
+// The mail body is "<enc>.<ciphertext>", labeled with the recipient's chat key's suite (see public/suites.js). HPKE's
+// info and the channel export name the suite's tag, so a body can't be passed off as another suite's.
+const sealInfo = (suite) => `${suite.tag} seal`, channelExport = (suite) => te.encode(`${suite.tag} channel`);
+const senderText = (msgText, to) => `${keyId(to)}\n${msgText}`;
 
 // Seal msg (an object) to the person with chat public key `to` (JWK), for their inbox `inboxId`.
 // from: an identity to say who it's from (GUID and public keys, with a signature); null keeps the sender unknown.
 // Returns { body: "enc.ciphertext" for the mail, channel: the secret this opens, for channelOf() }.
 export async function sealTo(to, inboxId, msg, from = null) {
+  const suite = suiteFor(to);
+  if (!suite) throw new Error("This person's keys are from a version of Bored this page can't write to");
   const text = JSON.stringify(msg);
   const inner = { msg: text };
   if (from) {
-    inner.sender = { guid: from.guid, chat: publicJwk(from.chat), sign: publicJwk(from.sign), inbox: from.inbox,
+    inner.sender = { guid: from.guid, chat: cleanKey(from.chat), sign: cleanKey(from.sign), inbox: from.inbox,
       sig: await sign(from.signKey, 'sender', senderText(text, to)) };
   }
-  const s = await setupS(await importPublicKey(to), SEAL_INFO);
+  const s = await suite.sealTo(to, sealInfo(suite));
   const ct = await s.seal(te.encode(inboxId), te.encode(JSON.stringify(inner)));
-  return { body: `${b64u.enc(s.enc)}.${b64u.enc(ct)}`, channel: b64u.enc(await s.export(te.encode(CHANNEL_EXPORT), 32)) };
+  return { body: label(suite.id, `${b64u.enc(s.enc)}.${b64u.enc(ct)}`), channel: b64u.enc(await s.export(channelExport(suite), 32)) };
 }
 
 // Open a sealed envelope from inbox `inboxId` with identity `me` (chat and chatKey are used): { msg, sender (null
@@ -99,18 +108,20 @@ export async function sealTo(to, inboxId, msg, from = null) {
 // check out.
 export async function openSealed(body, inboxId, me) {
   try {
-    const [enc, ct] = String(body).split('.');
-    const pk = await importPublicKey(publicJwk(me.chat));
-    const r = await setupR(b64u.dec(enc), { privateKey: me.chatKey, publicKey: pk }, SEAL_INFO);
+    const suite = suiteFor(me.chat), { suite: id, rest } = unlabel(body);
+    if (!suite || suite.id !== id) return null;
+    const [enc, ct] = rest.split('.');
+    const r = await suite.openWith(b64u.dec(enc), handle(me.chatKey), me.chat, sealInfo(suite));
     const inner = JSON.parse(td.decode(await r.open(te.encode(inboxId), b64u.dec(ct))));
     const msg = JSON.parse(inner.msg);
     let sender = null;
     if (inner.sender) {
       const { guid, chat, sign: signer, sig } = inner.sender;
       if (typeof guid !== 'string' || !(await verify(signer, 'sender', senderText(inner.msg, me.chat), sig))) return null;
-      sender = { guid, chat: publicJwk(chat), sign: publicJwk(signer) };
+      sender = { guid, chat: cleanKey(chat), sign: cleanKey(signer) };
+      if (!sender.chat || !sender.sign) return null;
     }
-    return { msg, sender, channel: b64u.enc(await r.export(te.encode(CHANNEL_EXPORT), 32)) };
+    return { msg, sender, channel: b64u.enc(await r.export(channelExport(suite), 32)) };
   } catch { return null; }
 }
 

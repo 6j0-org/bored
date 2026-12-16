@@ -29,6 +29,7 @@ import {
   vault, hasKeys, myPublicKeys, signRecord, openRecord, sealTo, openSealed, channelOf, sealChannel, openChannel, inboxIdOf,
   sign, verify, b64u, helloText, groupOf, sealGroup, openGroup, newGroupSecret,
 } from './secure.js';
+import { sameKey } from './suites.js';
 import { derive, nextMessage, orderChannel, cleanMembers, LIVE, cleanGuests, guestsFor, MAX_GUEST_NAME } from './posts.js';
 import { changedFields } from './postfields.js';
 import { wallNow } from './when.js';
@@ -99,7 +100,7 @@ export async function keysFor(guids) {
 // A sender is who they say if their keys match the ones saved for them (or there are none saved yet).
 const knownKeysMatch = (guid, sender) => {
   const k = vault.data.contacts[guid]?.keys;
-  return !k || (k.sign.x === sender.sign.x && k.sign.y === sender.sign.y && k.chat.x === sender.chat.x && k.chat.y === sender.chat.y);
+  return !k || (sameKey(k.sign, sender.sign) && sameKey(k.chat, sender.chat));
 };
 
 async function readMainInbox(rows) {
@@ -398,7 +399,7 @@ export function hostContact(post) {
   const contacts = hasKeys() ? vault.data.contacts : {};
   if (post?.host && contacts[post.host]) return post.host;
   const k = post?.signer;
-  return (k && Object.keys(contacts).find(g => contacts[g].keys?.sign?.x === k.x && contacts[g].keys?.sign?.y === k.y)) || null;
+  return (k && Object.keys(contacts).find(g => sameKey(contacts[g].keys?.sign, k))) || null;
 }
 
 // Ask to join a post. The channel secret goes into my vault before anything is sent, so it can't be lost.

@@ -274,7 +274,8 @@ of. Everything else happens in the browser: filtering Discover, who's in, the wa
   ID server's job (see below).
 - **Keys.** Each account has an ECDH P-256 *chat key* and an ECDSA P-256 *signing key*. The private halves are
   encrypted with the vault key, so your 6j0 ID can unlock them on a new device, and the browser keeps them as
-  non-extractable WebCrypto keys. Each account also has a *main inbox*: a random token only its vault holds; the
+  non-extractable WebCrypto keys. Which algorithms these are is set by a numbered *suite* (`public/suites.js`), so
+  they can be replaced; Bored is moving off P-256 (`docs/crypto-migration.md`). Each account also has a *main inbox*: a random token only its vault holds; the
   server files mail under the token's SHA-256.
 - **Mail** (`public/envelope.js`) is built from standard parts, with nothing invented at the crypto layer:
   - *Sealed envelope:* HPKE (RFC 9180; DHKEM(P-256), HKDF-SHA256, AES-128-GCM, in `public/hpke.js`, checked against
@@ -384,7 +385,9 @@ See `TODO.md` for the full list of open security and privacy issues.
 - `public/examples.js`: the example posts, shared by that deck and the demo (`demo.js`)
 - `public/app.js`: single-page front-end (vanilla JS, swipe deck with pointer/touch/keyboard)
 - `public/secure.js`: 6j0 ID handoff, encrypted vault, and key storage
-- `public/hpke.js`: HPKE (RFC 9180) on WebCrypto, one cipher suite
+- `public/hpke.js`: HPKE (RFC 9180) on WebCrypto, for any KEM, KDF, and AEAD
+- `public/suites.js`: the cryptographic suites (which algorithms made each key, signature, and encrypted object), their
+  labels, and which suites are read and written; see `docs/crypto-migration.md`
 - `public/envelope.js`: the mail formats: signatures, signed records, sealed envelopes, and channels
 - `public/posts.js`: the rules for posts, requests, matches, and chat as messages, and `derive()`, which replays them
 - `public/mail.js`: the mail loop (read, check, replay) and everything the app sends

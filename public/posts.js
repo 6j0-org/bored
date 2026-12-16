@@ -65,6 +65,7 @@
 //              no text); a deleted message can't be edited
 
 import { parseWhen, occurrenceOver, nextOccurrence } from './when.js';
+import { sameKey, cleanKey, keyId } from './suites.js';
 
 export const POST_STATUSES = ['open', 'full', 'past', 'cancelled'];
 export const LIVE = ['open', 'full'];
@@ -87,7 +88,6 @@ const SENDER = {
 };
 const SECRET_RE = /^[A-Za-z0-9_-]{43}$/;
 
-const sameKey = (a, b) => Boolean(a && b && a.x === b.x && a.y === b.y);
 const isPost = (p) => p && typeof p.pid === 'string' && p.pid && Number.isInteger(p.v) && p.v > 0 && POST_STATUSES.includes(p.status);
 
 // ---------- one channel ----------
@@ -194,11 +194,9 @@ function apply(st, m) {
 // ---------- group chats ----------
 
 // A group's members: [{ guid, chat, sign, inbox }], one per GUID, in GUID order.
-const isKey = (k) => Boolean(k && typeof k.x === 'string' && typeof k.y === 'string');
-const jwk = (k) => ({ kty: 'EC', crv: 'P-256', x: k.x, y: k.y });
 export const cleanMembers = (list) => [...new Map((Array.isArray(list) ? list : [])
-  .filter(p => p && typeof p.guid === 'string' && isKey(p.chat) && isKey(p.sign))
-  .map(p => [p.guid, { guid: p.guid, chat: jwk(p.chat), sign: jwk(p.sign), inbox: typeof p.inbox === 'string' ? p.inbox : null }]))
+  .filter(p => p && typeof p.guid === 'string' && cleanKey(p.chat) && cleanKey(p.sign))
+  .map(p => [p.guid, { guid: p.guid, chat: cleanKey(p.chat), sign: cleanKey(p.sign), inbox: typeof p.inbox === 'string' ? p.inbox : null }]))
   .values()].sort((a, b) => a.guid.localeCompare(b.guid));
 const sameMembers = (a = [], b = []) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -399,7 +397,7 @@ export function derive({ me, posts = [], channels = [], passed = [], passedAt = 
   const stats = {
     hosted: hosting.filter(h => h.counts.attended > 0).length,
     attended: went.length,
-    helped: new Set(went.filter(r => (r.post?.tags || []).includes('help')).map(r => r.hello.host?.guid || r.post.signer?.x)).size,
+    helped: new Set(went.filter(r => (r.post?.tags || []).includes('help')).map(r => r.hello.host?.guid || keyId(r.post.signer))).size,
   };
   return { posts: latest, deck, past, swiped, requests, hosting, todo, badges, together, stats };
 }

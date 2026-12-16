@@ -23,10 +23,10 @@
 import { db } from './db.js';
 import { EXAMPLES, exampleWhen } from './public/examples.js';
 import * as env from './public/envelope.js';
+import { newChatKey, newSignKey, unlabel, suiteOfKey } from './public/suites.js';
 import { nextMessage } from './public/posts.js';
 
 const q = (sql) => db.prepare(sql);
-const subtle = globalThis.crypto.subtle;
 
 // Demo accounts get fixed, recognizable GUIDs (…-00000000000N). The names are only used inside this file, and as
 // the nicknames a demo visitor starts with. New accounts go at the end: the GUID is the position in this list.
@@ -86,16 +86,14 @@ const byInbox = new Map(); // main inbox ID → handle
 const posts = new Map();
 
 const randomId = () => env.b64u.enc(globalThis.crypto.getRandomValues(new Uint8Array(16)));
-const drop = (inbox, body) => q('INSERT INTO mail (inbox, body) VALUES (?, ?)').run(inbox, body);
+const drop = (inbox, body) => q('INSERT INTO mail (inbox, body, suite) VALUES (?, ?, ?)').run(inbox, body, unlabel(body).suite);
 const fullFields = (f) => ({ cost_amount: 0, cost_currency: 'USD', online: 0, max_attendees: null, ...f });
 
 async function newIdentity(guid) {
-  const chat = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
-  const sign = await subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+  const chat = await newChatKey(), sign = await newSignKey();
   const inboxToken = env.newInboxToken();
   return {
-    guid, inboxToken, inbox: await env.inboxIdOf(inboxToken), chatKey: chat.privateKey, signKey: sign.privateKey,
-    chat: env.publicJwk(await subtle.exportKey('jwk', chat.publicKey)), sign: env.publicJwk(await subtle.exportKey('jwk', sign.publicKey)),
+    guid, inboxToken, inbox: await env.inboxIdOf(inboxToken), chatKey: chat.key, signKey: sign.key, chat: chat.pub, sign: sign.pub,
   };
 }
 
@@ -115,7 +113,7 @@ export async function seedDemo() {
       when_text: exampleWhen(e.when), max_attendees: e.max ?? null, cost_amount: e.cost || 0, cost_currency: e.currency || 'USD' }),
       pid: randomId(), v: 1, kind: 'public', status: 'open', reply: { chat: host.chat, inbox: host.inbox } };
     const record = await env.signRecord(host, 'post', post);
-    q('INSERT INTO public_posts (pid, host_id, v, body, seq) VALUES (?, ?, ?, ?, ?)').run(post.pid, ids[e.host], 1, JSON.stringify(record), i + 1);
+    q('INSERT INTO public_posts (pid, host_id, v, body, seq, suite) VALUES (?, ?, ?, ?, ?, ?)').run(post.pid, ids[e.host], 1, JSON.stringify(record), i + 1, suiteOfKey(record.signer));
     posts.set(post.pid, { host: e.host, post, at: Infinity, autoAccept: i % 2 === 0 || SEED_JOINS.includes(e.title) });
   }
   return { users: Object.keys(people).length, posts: EXAMPLES.length };

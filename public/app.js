@@ -11,6 +11,7 @@ import {
   invitesForMe, answerInvite, sendInvite, declinedInvites, keysFor, myInboxTokens, setGuests, setHostGuests, hostGuestsOf, loadPast,
 } from './mail.js';
 import { LIVE, MAX_GUEST_NAME } from './posts.js';
+import { sameKey, keyId } from './suites.js';
 import { postFields, FIELD_LABELS, MAX_GUESTS_LIMIT } from './postfields.js';
 import { CURRENCIES, DEFAULT_CURRENCY, costLabel } from './cost.js';
 import { toSvg as identicon } from './vendor/jdenticon.js';
@@ -566,7 +567,8 @@ function connectSheet({ token, key, name, info, ready }) {
 function inviteHost(pid) {
   const post = mailView()?.posts.get(pid);
   if (!post) return toast('That post is gone.');
-  inviteToConnect({ reply: post.reply, to: post.signer?.x, icon: post.signer ? `${post.signer.x}.${post.signer.y}` : null });
+  // `to` is what the vault remembers the invitation by: a suite 1 key's x, as it always was, otherwise its keyId.
+  inviteToConnect({ reply: post.reply, to: post.signer?.x ?? keyId(post.signer) ?? undefined, icon: keyId(post.signer) });
 }
 function inviteToConnect({ reply, to, icon }) {
   if (Object.values(vault.data.invites || {}).some(i => i?.direct && i.to === to)) {
@@ -1671,10 +1673,10 @@ function eventCard(t, { who = null, mine = false, menu = [], ended = false } = {
 // filters for them. The browser filters them itself: the server never learns what you're looking for, or where.
 // The host shows by name when they're a contact (a share says who it's from; a public post is matched by its
 // signing key), otherwise as an icon made from their signing key.
-const contactBySign = (key) => key && Object.keys(vault.data.contacts).find(g => vault.data.contacts[g].keys?.sign?.x === key.x && vault.data.contacts[g].keys?.sign?.y === key.y);
+const contactBySign = (key) => key && Object.keys(vault.data.contacts).find(g => sameKey(vault.data.contacts[g].keys?.sign, key));
 const mailCard = (p) => ({
   ...p, id: `m:${p.pid}`, post: p, visibility: p.kind, tags: p.tags || [],
-  host: { guid: p.host || contactBySign(p.signer) || null, icon: p.signer ? `${p.signer.x}.${p.signer.y}` : null },
+  host: { guid: p.host || contactBySign(p.signer) || null, icon: keyId(p.signer) },
 });
 function distanceKm({ lat, lon }, location) {
   const m = /^(-?[\d.]+),(-?[\d.]+)$/.exec(location || '');
@@ -3328,7 +3330,6 @@ const postText = (p) => [p.title, p.details, p.location_name, ...(p.tags || [])]
 
 // Blocking: people are blocked by GUID (contacts) or signing key (the host of a public post I don't know), and a
 // contact is also blocked by any key saved for them, so their public posts are caught too.
-const sameKey = (a, b) => Boolean(a && b && a.x === b.x && a.y === b.y);
 function isBlocked({ guid = null, sign = null } = {}) {
   const b = Object.values(mod().blocked);
   if (!b.length) return false;
@@ -3341,7 +3342,7 @@ async function setBlocked(who, on) {
   const sign = who.sign || (who.guid && vault.data.contacts[who.guid]?.keys?.sign) || null;
   await saveMod((m) => {
     for (const [k, x] of Object.entries(m.blocked)) if ((who.guid && x.guid === who.guid) || (sign && sameKey(x.sign, sign))) delete m.blocked[k];
-    if (on) m.blocked[who.guid || `k:${sign.x}.${sign.y}`] = { guid: who.guid || null, sign, name: String(who.name || '').slice(0, 80), at: Date.now() };
+    if (on) m.blocked[who.guid || `k:${keyId(sign)}`] = { guid: who.guid || null, sign, name: String(who.name || '').slice(0, 80), at: Date.now() };
   });
   syncAudiences().catch(err => toast(err.message));
 }
@@ -3714,7 +3715,7 @@ function moderationHtml() {
 
     <h3 class="sub-title">Blocked</h3>
     ${blocked.length ? `<div class="list">${blocked.map(([key, b]) => `
-      <div class="row">${avatar(b.guid || (b.sign ? `${b.sign.x}.${b.sign.y}` : null))}
+      <div class="row">${avatar(b.guid || keyId(b.sign))}
         <div class="grow"><div class="title">${esc((b.guid && isContact(b.guid) && displayName(b.guid)) || b.name || 'Someone')}</div>
           <div class="sub">Blocked ${b.at ? fmt(b.at) : ''}</div></div>
         <button type="button" class="btn small" data-unblock="${esc(key)}">Unblock</button>

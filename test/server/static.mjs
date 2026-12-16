@@ -38,7 +38,7 @@ await r.arrayBuffer();
 
 // index.html preloads every module app.js imports, and the import map's CSP hash still matches.
 const html = await (await fetch(BASE + '/')).text();
-for (const m of ['/app.js', '/mail.js', '/posts.js', '/secure.js', '/hpke.js', '/vendor/jdenticon.js']) {
+for (const m of ['/app.js', '/mail.js', '/posts.js', '/secure.js', '/hpke.js', '/suites.js', '/vendor/jdenticon.js']) {
   assert.ok(html.includes(`<link rel="modulepreload" href="${m}">`), `preloads ${m}`);
 }
 console.log('static: ok');

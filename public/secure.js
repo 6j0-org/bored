@@ -86,12 +86,13 @@ export async function clearKeys() {
   try { await idbDo('readwrite', s => s.delete('session')); } catch {}
 }
 
-// Unwrap the vault key with a key-encryption key, decrypt the chat private key, keep both non-extractable.
+// Unwrap the vault key with a key-encryption key, decrypt the chat private key, keep both non-extractable. An account
+// whose keys were cleared at a migration's deadline has no chat key: ensureKeys() makes new ones.
 async function installKeys(guid, kek, wrappedKey, chatPrivkey) {
   const raw = await openBytes(kek, wrappedKey);
   const vaultKey = await subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
-  const { key, pub } = await loadChatKey(await openText(vaultKey, chatPrivkey));
-  keys = { guid, vaultKey, chatKey: key, chatPub: pub };
+  const chat = chatPrivkey ? await loadChatKey(await openText(vaultKey, chatPrivkey)) : { key: null, pub: null };
+  keys = { guid, vaultKey, chatKey: chat.key, chatPub: chat.pub };
   await saveKeys();
 }
 
@@ -131,6 +132,13 @@ export async function ensureKeys(api, { move = true } = {}) {
     catch (e) { if (e.status !== 409) throw e; } // another device was first
     mine = await api('/api/me/keys');
   };
+  // No keys: this account never moved, and its keys were cleared at the migration's deadline. Start again with new
+  // ones; its contacts see them as changed.
+  if (!mine.chatPubkey) {
+    const chat = await newChatKey(), sign = await newSignKey();
+    await put({ reset: { chatPubkey: chat.pub, chatPrivkey: await seal(keys.vaultKey, chat.secret),
+      signPubkey: sign.pub, signPrivkey: await seal(keys.vaultKey, sign.secret) } });
+  }
   if (!mine.signPrivkey) {
     const k = await newSignKey(suiteOfKey(mine.chatPubkey)); // the chat key's suite: a migration moves both together
     await put({ signPubkey: k.pub, signPrivkey: await seal(keys.vaultKey, k.secret) });
@@ -189,9 +197,12 @@ async function moveKeys(api, mine) {
 // For tests: check the keys with the server again on the next ensureKeys(), as a new page load would.
 export const recheckKeys = () => { keysChecked = false; };
 
-// The migration to a new suite, as this browser knows it: { to, deadline, migratedAt, old: { chat, sign } | null }, or
-// null when there's none.
-export const migrationState = () => (keys?.migration ? { ...keys.migration, migratedAt: keys.migratedAt, old: keys.old ? { chat: keys.old.chatPub, sign: keys.old.signPub } : null } : null);
+// The migration to a new suite, as this browser knows it: { to, deadline, past, migratedAt, old: { chat, sign } | null },
+// or null when there's none. past: the deadline has passed, and the server has deleted what's left in older suites.
+export const migrationState = () => (keys?.migration ? {
+  ...keys.migration, past: Date.now() >= Date.parse(keys.migration.deadline), migratedAt: keys.migratedAt,
+  old: keys.old ? { chat: keys.old.chatPub, sign: keys.old.signPub } : null,
+} : null);
 // Tell the server this account finished moving (docs/crypto-migration.md, 6.5).
 export async function markMigrated(api) {
   await api('/api/me/migrated', { method: 'POST' });

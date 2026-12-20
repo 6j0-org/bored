@@ -1,8 +1,29 @@
 # Moving Bored's encryption off P-256
 
 Status: decided December 16, 2026. Release A (labels and the registry, suite 1 only) is built. Release B (suite 2 and
-the migration) is built, with the differences from this plan noted in [Release B as built](#release-b-as-built). C and
-D are not.
+the migration) is built and was deployed December 20, 2026, which set the deadline to January 19, 2027, 21:45 UTC.
+Release C (the deadline) is built: see [Release C as built](#release-c-as-built). D is not.
+
+### Release C as built
+
+- **When:** the server checks at startup and every hour, and acts once the deadline in `crypto_migration` has passed.
+  So release C can be deployed any time before the deadline. It does nothing until then, and acts within an hour of
+  it.
+- **What goes:**
+  - All mail and public posts in suites older than the migration's (`suite < to`).
+  - Every account's old keys (the `old_*` columns).
+  - The keys of accounts that never moved. Transition statements stay: they're public, and they let a contact who
+    comes back later check a move.
+- **What's refused from then on:** mail in an older suite (400), and key moves (409).
+- **Accounts that never moved:** they have no keys. At their next sign-in, the browser makes new suite 2 keys
+  (`PUT /api/me/keys` `reset`, taken only when the account has none). There's no transition statement, so their
+  contacts see the keys as changed. Their inbox, vault, contacts, and posts stay. Live posts are signed again and
+  shared again, like in 6.3.
+- **Vaults:** after the deadline, the browser forgets requests on suite 1 channels (nothing is left on them, and the
+  host no longer has them) and kept shares. Kept invitations stay.
+- **Tests:** `test/server/deadline.mjs` seeds a database as it would be at the deadline and starts the server past
+  it. The browser's `reset` and vault cleanup aren't covered by a test: the test servers can't be run past a deadline
+  with browser-made accounts.
 
 ### Release B as built
 

@@ -577,13 +577,39 @@ const migration = (() => {
 const keySuite = (json) => { try { return suiteOfKey(JSON.parse(json)); } catch { return null; } };
 const parsed = (json) => (json ? JSON.parse(json) : null);
 
+// The deadline (docs/crypto-migration.md, release C). Once it's passed, what's left in older suites goes, and stays
+// gone: mail and public posts from them are deleted and no longer taken, every account's old keys (the ones it moved
+// from) are cleared, and so are the keys of accounts that never moved, which get new ones at their next sign-in
+// (PUT /api/me/keys reset). Transition statements stay: they're public, and let contacts who come back later check a
+// move. Checked at startup and every hour, so it happens within an hour of the deadline, whenever this was deployed.
+const pastDeadline = () => Boolean(migration && Date.now() >= Date.parse(migration.deadline));
+function retireOldSuites() {
+  if (!pastDeadline()) return;
+  const to = migration.to;
+  const counts = tx(() => {
+    const mail = Number(q('DELETE FROM mail WHERE suite < ?').run(to).changes);
+    const posts = Number(q('DELETE FROM public_posts WHERE suite < ?').run(to).changes);
+    const old = Number(q(`UPDATE users SET old_chat_pubkey = NULL, old_chat_privkey = NULL, old_sign_pubkey = NULL,
+      old_sign_privkey = NULL WHERE old_chat_pubkey IS NOT NULL OR old_sign_pubkey IS NOT NULL`).run().changes);
+    const stuck = q('SELECT id, chat_pubkey FROM users WHERE chat_pubkey IS NOT NULL').all().filter(u => keySuite(u.chat_pubkey) < to);
+    const clear = q(`UPDATE users SET chat_pubkey = NULL, chat_privkey = NULL, sign_pubkey = NULL, sign_privkey = NULL,
+      key_transition = NULL WHERE id = ?`);
+    for (const u of stuck) clear.run(u.id);
+    return { mail, posts, old, stuck: stuck.length };
+  });
+  if (Object.values(counts).some(Boolean))
+    console.log(`Past the suite ${to} deadline: deleted ${counts.mail} mail and ${counts.posts} public posts, cleared old keys of ${counts.old} accounts and the keys of ${counts.stuck} that never moved`);
+}
+retireOldSuites();
+setInterval(retireOldSuites, 60 * 60 * 1000).unref();
+
 // My keys, for this browser's ensureKeys(): the public ones, the encrypted private ones, and my main inbox ID. During a
 // migration, also the keys I moved from (old), the migration, and whether I've finished mine (migratedAt).
 route('GET', '/api/me/keys', async ({ user, res }) => {
   send(res, 200, {
     chatPubkey: parsed(user.chat_pubkey), signPubkey: parsed(user.sign_pubkey),
     chatPrivkey: user.chat_privkey, signPrivkey: user.sign_privkey, inboxId: user.inbox_id,
-    old: user.old_chat_pubkey ? {
+    old: user.old_chat_pubkey && !pastDeadline() ? {
       chatPubkey: parsed(user.old_chat_pubkey), chatPrivkey: user.old_chat_privkey,
       signPubkey: parsed(user.old_sign_pubkey), signPrivkey: user.old_sign_privkey,
     } : null,
@@ -596,6 +622,7 @@ route('GET', '/api/me/keys', async ({ user, res }) => {
 // keys. My current keys become my old ones. 409 if they're already in that suite (another device was first).
 async function moveKeys(user, m) {
   if (keySuite(user.chat_pubkey) === WRITE) throw new HttpError(409, 'This account has already moved to new keys');
+  if (pastDeadline()) throw new HttpError(409, 'The time to move these keys is over');
   const fields = {
     chatPub: await publicKeyField(m.chatPubkey), chatPriv: sealed(m.chatPrivkey, 'chat key'),
     signPub: await publicKeyField(m.signPubkey, 'signing key'), signPriv: sealed(m.signPrivkey, 'signing key'),
@@ -614,7 +641,21 @@ async function moveKeys(user, m) {
 }
 
 // Set my signing key and main inbox, once each: 409 if they're already set (another device was first).
+// New keys for an account whose keys were cleared at the deadline (it never moved): { reset: { chatPubkey,
+// chatPrivkey, signPubkey, signPrivkey } }, in the suite new keys are made with. No transition statement: the old keys
+// are gone, so contacts who saved them see the keys as changed. 409 if the account has keys (another device was first).
+async function resetKeys(user, r) {
+  const fields = {
+    chatPub: await publicKeyField(r.chatPubkey), chatPriv: sealed(r.chatPrivkey, 'chat key'),
+    signPub: await publicKeyField(r.signPubkey, 'signing key'), signPriv: sealed(r.signPrivkey, 'signing key'),
+  };
+  const done = q(`UPDATE users SET chat_pubkey = ?, chat_privkey = ?, sign_pubkey = ?, sign_privkey = ?, key_transition = NULL
+    WHERE id = ? AND chat_pubkey IS NULL`).run(fields.chatPub, fields.chatPriv, fields.signPub, fields.signPriv, user.id);
+  if (!done.changes) throw new HttpError(409, 'This account already has keys');
+}
+
 route('PUT', '/api/me/keys', async ({ user, body, res }) => {
+  if (body.reset !== undefined) await resetKeys(user, body.reset || {});
   if (body.move !== undefined) await moveKeys(user, body.move || {});
   if (body.signPubkey !== undefined) {
     // The first signing key is in the chat key's suite: an account from before a migration gets one to move with.
@@ -674,6 +715,9 @@ route('POST', '/api/mail', async ({ user, body, res }) => {
     return { inbox: inboxField(m.inbox), body: b, suite };
   });
   if (!items.length || items.length > MAX_BATCH) throw new HttpError(400, `Send 1 to ${MAX_BATCH} messages at a time`);
+  // After the deadline, nothing more in the suites it retired.
+  if (pastDeadline() && items.some(m => m.suite < migration.to))
+    throw new HttpError(400, 'That was encrypted the way Bored no longer uses. Reload Bored and try again.');
   // Mail sealed to an account's old keys after it moved can't be opened by it for long: tell the sender to look again.
   for (const m of items) {
     const owner = q('SELECT chat_pubkey FROM users WHERE inbox_id = ?').get(m.inbox);

@@ -460,6 +460,7 @@ async function migrateStep() {
   if (!m || !hasKeys()) return false;
   const me = myPublicKeys();
   if (suiteOfKey(me.chat) < m.to) return false; // the keys haven't moved (secure.js does that first)
+  if (m.past) await forgetRetired(m);
   let sent = false;
   // 6.3: my live posts.
   for (const [pid, p] of Object.entries(vault.data.posts || {})) {
@@ -523,6 +524,21 @@ async function shareAgain(pid) {
     if (q) q.sharedKeys = { ...q.sharedKeys, ...Object.fromEntries(moved.map(g => [g, keyId(keys[g].chat)])) };
   });
   return true;
+}
+
+// After the deadline (release C in docs/crypto-migration.md) the server has deleted everything in older suites: forget
+// requests whose channel was in one (nothing is left on it, and the host no longer has them), and kept shares (their
+// hosts never moved). Kept invitations stay: they're only tokens.
+async function forgetRetired(m) {
+  const gone = Object.keys(vault.data.requests || {}).filter(ch => secretSuite(ch) < m.to);
+  if (!gone.length && !vault.data.keptShares) return;
+  await vault.update(api, (d) => {
+    for (const ch of gone) delete d.requests[ch];
+    for (const r of Object.values(d.requests || {})) if (gone.includes(r.movedFrom)) delete r.movedFrom;
+    delete d.keptShares;
+  });
+  for (const ch of gone) box.channels.delete(ch);
+  for (const c of box.channels.values()) if (gone.includes(c.movedFrom)) delete c.movedFrom;
 }
 
 // Move one of my requests to a new channel to its host's new keys: a join like the first, as it stands now, with

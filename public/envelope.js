@@ -15,7 +15,7 @@
 // - Channel: every sealed envelope also gives sender and recipient a shared secret (HPKE's secret export). A request
 //   to join opens one; everything after it about that request goes over it, to two inboxes worked out from it.
 
-import { SUITES, READ, suiteFor, cleanKey, keyId, sameKey, handle, unlabel, label, sign as signBytes, verify as verifyBytes } from './suites.js';
+import { SUITES, READ, WRITE, suiteFor, cleanKey, keyId, sameKey, handle, unlabel, label, sign as signBytes, verify as verifyBytes } from './suites.js';
 export { cleanKey, keyId, sameKey } from './suites.js';
 
 const subtle = globalThis.crypto.subtle;
@@ -73,6 +73,35 @@ export async function openRecord(kind, record, expectedSigner) {
   try { return JSON.parse(record.body); } catch { return null; }
 }
 
+// ---------- key transitions ----------
+// When an account moves to a new suite (docs/crypto-migration.md), it publishes a transition statement: its new public
+// keys, signed by its old signing key and by its new one, over the same text. Contacts who saved its old keys accept the
+// new ones only if both signatures check out, so the server can't swap keys during a move.
+// A statement is { old: { chat, sign }, new: { chat, sign }, oldSig, newSig }; old.sign is null for an account that
+// never had a signing key (and then there's no oldSig).
+export const transitionText = (guid, oldKeys, newKeys) => JSON.stringify({
+  guid, old: { chat: keyId(oldKeys.chat), sign: keyId(oldKeys.sign) }, new: { chat: keyId(newKeys.chat), sign: keyId(newKeys.sign) },
+});
+export async function signTransition(guid, oldKeys, oldSignKey, newKeys, newSignKey) {
+  const text = transitionText(guid, oldKeys, newKeys);
+  return {
+    old: { chat: cleanKey(oldKeys.chat), sign: oldKeys.sign ? cleanKey(oldKeys.sign) : null },
+    new: { chat: cleanKey(newKeys.chat), sign: cleanKey(newKeys.sign) },
+    oldSig: oldSignKey ? await sign(oldSignKey, 'transition', text) : null,
+    newSig: await sign(newSignKey, 'transition', text),
+  };
+}
+// Whether t moves guid's keys from `from` (the keys I have for them) to t.new, signed by both. requireOld: the old
+// signing key must have signed it (false only for an account that never had one).
+export async function checkTransition(guid, t, from, { requireOld = true } = {}) {
+  if (!t || typeof t !== 'object' || !t.old || !t.new || !cleanKey(t.new.chat) || !cleanKey(t.new.sign)) return false;
+  if (!sameKey(t.old.chat, from.chat) || (from.sign ? !sameKey(t.old.sign, from.sign) : t.old.sign)) return false;
+  const text = transitionText(guid, t.old, t.new);
+  if (!(await verify(t.new.sign, 'transition', text, t.newSig))) return false;
+  if (!t.old.sign) return !requireOld;
+  return verify(t.old.sign, 'transition', text, t.oldSig);
+}
+
 // ---------- inboxes ----------
 // An inbox is a random token only its reader knows; the server files mail under SHA-256(token) and hands it out to
 // whoever shows the token. Everyone's main inbox ID is public (to their contacts); channel inboxes are known only to
@@ -91,7 +120,7 @@ const senderText = (msgText, to) => `${keyId(to)}\n${msgText}`;
 // Returns { body: "enc.ciphertext" for the mail, channel: the secret this opens, for channelOf() }.
 export async function sealTo(to, inboxId, msg, from = null) {
   const suite = suiteFor(to);
-  if (!suite) throw new Error("This person's keys are from a version of Bored this page can't write to");
+  if (!suite?.cleanKey(to)) throw new Error("This person's keys are from a version of Bored this page can't write to");
   const text = JSON.stringify(msg);
   const inner = { msg: text };
   if (from) {
@@ -100,7 +129,7 @@ export async function sealTo(to, inboxId, msg, from = null) {
   }
   const s = await suite.sealTo(to, sealInfo(suite));
   const ct = await s.seal(te.encode(inboxId), te.encode(JSON.stringify(inner)));
-  return { body: label(suite.id, `${b64u.enc(s.enc)}.${b64u.enc(ct)}`), channel: b64u.enc(await s.export(channelExport(suite), 32)) };
+  return { body: label(suite.id, `${b64u.enc(s.enc)}.${b64u.enc(ct)}`), channel: label(suite.id, b64u.enc(await s.export(channelExport(suite), 32))) };
 }
 
 // Open a sealed envelope from inbox `inboxId` with identity `me` (chat and chatKey are used): { msg, sender (null
@@ -121,8 +150,40 @@ export async function openSealed(body, inboxId, me) {
       sender = { guid, chat: cleanKey(chat), sign: cleanKey(signer) };
       if (!sender.chat || !sender.sign) return null;
     }
-    return { msg, sender, channel: b64u.enc(await r.export(channelExport(suite), 32)) };
+    return { msg, sender, channel: label(suite.id, b64u.enc(await r.export(channelExport(suite), 32))) };
   } catch { return null; }
+}
+
+// ---------- shared secrets: channels and group chats ----------
+// A channel's secret comes from the envelope that opened it, and a group chat's from the host's browser. Each is
+// labeled like a key: "<suite>.<32 bytes in base64url>", unlabeled for suite 1. A channel is in the suite of the
+// envelope that opened it, a group in the suite its host's browser writes. What's sealed with one is labeled the same,
+// so the server can tell suite 1 mail from the rest (and erase it when that suite is retired). The keys come from the
+// secret with HKDF, under the suite's tag, so the same bytes in two suites would give unrelated keys.
+const SECRET_BYTES_RE = /^[A-Za-z0-9_-]{43}$/;
+export function secretSuite(secret) {
+  const { suite, rest } = unlabel(String(secret));
+  return SUITES[suite] && SECRET_BYTES_RE.test(rest) ? suite : null;
+}
+async function secretKeys(secret, names) {
+  const { suite, rest } = unlabel(secret);
+  if (!SUITES[suite] || !SECRET_BYTES_RE.test(rest)) throw new Error('Not a shared secret');
+  const tag = SUITES[suite].tag;
+  const base = await subtle.importKey('raw', b64u.dec(rest), 'HKDF', false, ['deriveKey', 'deriveBits']);
+  const info = (name) => ({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: te.encode(`${tag} ${name}`) });
+  const out = { suite };
+  for (const [field, name] of Object.entries(names)) {
+    out[field] = field === 'key'
+      ? await subtle.deriveKey(info(name), base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
+      : b64u.enc(await subtle.deriveBits(info(name), base, 256));
+  }
+  return out;
+}
+// What a secret seals is labeled with its suite; what it opens must carry the same label.
+const sealWith = async (k, text) => label(k.suite, await seal(k.key, text));
+async function openWith(k, body) {
+  if (unlabel(body).suite !== k.suite) throw new Error('Not sealed with this secret');
+  return openText(k.key, body);
 }
 
 // ---------- channels ----------
@@ -133,21 +194,35 @@ const channelCache = new Map();
 export const clearChannelCache = () => { channelCache.clear(); groupCache.clear(); };
 export async function channelOf(secret) {
   if (channelCache.has(secret)) return channelCache.get(secret);
-  const base = await subtle.importKey('raw', b64u.dec(secret), 'HKDF', false, ['deriveKey', 'deriveBits']);
-  const bits = async (info) => b64u.enc(await subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: te.encode(info) }, base, 256));
-  const ch = {
-    key: await subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: te.encode('bored-v1 channel key') },
-      base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']),
-    openerInbox: await bits('bored-v1 channel opener inbox'),
-    recipientInbox: await bits('bored-v1 channel recipient inbox'),
-  };
+  const ch = await secretKeys(secret, { key: 'channel key', openerInbox: 'channel opener inbox', recipientInbox: 'channel recipient inbox' });
   if (channelCache.size > 5000) channelCache.clear();
   channelCache.set(secret, ch);
   return ch;
 }
-export const sealChannel = async (secret, msg) => seal((await channelOf(secret)).key, JSON.stringify(msg));
+export const sealChannel = async (secret, msg) => sealWith(await channelOf(secret), JSON.stringify(msg));
 export async function openChannel(secret, body) {
-  try { return JSON.parse(await openText((await channelOf(secret)).key, body)); } catch { return null; }
+  try { return JSON.parse(await openWith(await channelOf(secret), body)); } catch { return null; }
+}
+
+// Moving a request to a new channel (docs/crypto-migration.md, 6.4): the person who asked sends a new join, sealed to
+// the host's new chat key, naming the old channel by a hash of its secret and proving they know the secret with an HMAC
+// over the host's new key and the join's id. Only the two people on a channel know its secret, so the host knows the
+// new channel is the same person's, and the server can't move anyone's request.
+export const secretHash = async (secret) => b64u.enc(await subtle.digest('SHA-256', te.encode(`bored move\n${secret}`)));
+async function moveMac(secret, hostChat, joinId) {
+  const { rest } = unlabel(secret);
+  const key = await subtle.importKey('raw', b64u.dec(rest), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return b64u.enc(await subtle.sign('HMAC', key, te.encode(`bored-v2 move\n${keyId(hostChat)}\n${joinId}`)));
+}
+export const moveProof = async (oldSecret, hostChat, joinId) => ({ of: await secretHash(oldSecret), proof: await moveMac(oldSecret, hostChat, joinId) });
+// Whether moved ({ of, proof }, from a join with id joinId sealed to my chat key hostChat) is from someone on the
+// channel with secret oldSecret.
+export async function checkMoveProof(oldSecret, hostChat, joinId, moved) {
+  try {
+    if (moved?.of !== await secretHash(oldSecret) || typeof moved.proof !== 'string') return false;
+    const want = await moveMac(oldSecret, hostChat, joinId);
+    return want.length === moved.proof.length && [...want].every((c, i) => c === moved.proof[i]);
+  } catch { return false; }
 }
 
 // What a hello signs: the GUID it claims and the channel, so it can't be replayed on another channel.
@@ -161,28 +236,23 @@ export const helloText = async (secret, guid) => `${guid}\n${b64u.enc(await subt
 const groupCache = new Map();
 export async function groupOf(secret) {
   if (groupCache.has(secret)) return groupCache.get(secret);
-  const base = await subtle.importKey('raw', b64u.dec(secret), 'HKDF', false, ['deriveKey', 'deriveBits']);
-  const g = {
-    key: await subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: te.encode('bored-v1 group key') },
-      base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']),
-    inbox: b64u.enc(await subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: te.encode('bored-v1 group inbox') }, base, 256)),
-  };
+  const g = await secretKeys(secret, { key: 'group key', inbox: 'group inbox' });
   if (groupCache.size > 1000) groupCache.clear();
   groupCache.set(secret, g);
   return g;
 }
-export const newGroupSecret = () => b64u.enc(globalThis.crypto.getRandomValues(new Uint8Array(32)));
+export const newGroupSecret = (suite = WRITE) => label(suite, b64u.enc(globalThis.crypto.getRandomValues(new Uint8Array(32))));
 const groupText = async (secret, m) => `${b64u.enc(await subtle.digest('SHA-256', te.encode(secret)))}\n${m}`;
 // Seal a group message, signed with signKey. msg must carry the sender's guid.
 export async function sealGroup(secret, signKey, msg) {
   const m = JSON.stringify(msg);
-  return seal((await groupOf(secret)).key, JSON.stringify({ m, sig: await sign(signKey, 'group', await groupText(secret, m)) }));
+  return sealWith(await groupOf(secret), JSON.stringify({ m, sig: await sign(signKey, 'group', await groupText(secret, m)) }));
 }
 // Open a group message: { msg, check(signerJwk) }, or null if it doesn't open. check says whether the signature is
 // from that signing key (the caller looks up the keys for msg.guid).
 export async function openGroup(secret, body) {
   try {
-    const { m, sig } = JSON.parse(await openText((await groupOf(secret)).key, body));
+    const { m, sig } = JSON.parse(await openWith(await groupOf(secret), body));
     const msg = JSON.parse(m);
     if (!msg || typeof msg !== 'object' || typeof msg.guid !== 'string' || typeof msg.id !== 'string') return null;
     return { msg, check: async (signer) => verify(signer, 'group', await groupText(secret, m), sig) };

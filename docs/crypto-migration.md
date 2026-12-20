@@ -1,6 +1,38 @@
 # Moving Bored's encryption off P-256
 
-Status: decided December 16, 2026. Release A (labels and the registry, suite 1 only) is built; B, C, and D are not.
+Status: decided December 16, 2026. Release A (labels and the registry, suite 1 only) is built. Release B (suite 2 and
+the migration) is built, with the differences from this plan noted in [Release B as built](#release-b-as-built). C and
+D are not.
+
+### Release B as built
+
+- **Suites:** `WRITE = 2`. New accounts start in suite 2. Channel and group chat secrets are labeled with their suite
+  like keys are, and so is what's sealed with them, so the server can tell suite 1 channel and group mail apart from
+  suite 2.
+- **Group chats:** suite 2 keys are about 5 KB a person, too big to list everyone's in each `group` message. Member
+  lists now carry a SHA-256 fingerprint of each person's keys. The host posts the keys once to the group's inbox in
+  `roster` messages, and members accept roster keys only where they match a fingerprint. The host replaces a group
+  secret that went over a suite 1 channel once everyone in the plan is on a suite 2 channel.
+- **Progress:** kept per step, not as a `done` list. Each step tells from the data whether it's done: the server's
+  keys (6.1), each post's signer and `sharedKeys` (6.3), each request's `movedFrom`/`movedTo` (6.4), and the account's
+  `migrated_at`, plus the vault's `migration.inboxErased` (6.5).
+- **Requests:** a moved request is a new `join` carrying `moved: { of, proof }`, and keeps its place in line. The
+  host's browser carries an `accepted` or `waitlisted` answer over to the new channel. Until then, both sides show
+  the old channel. Once the new channel has caught up, the attendee erases the old channel's inboxes.
+- **Main inbox:** the host erases its suite 1 main inbox mail once no request to a live post is waiting to move.
+  Unanswered invitations are kept in the vault first, and so are shares from contacts who haven't moved yet.
+- **Contacts:** saved keys from an older suite are checked with the server before the main inbox is read. They're
+  checked again when a sender or a hello doesn't match them. A contact whose keys changed without a valid transition
+  statement is marked `keysChanged`, and the contact sheet says to delete them and invite them again.
+- **Server:** migration 9 (old key columns, `key_transition`, `migrated_at`), the `crypto_migration` setting (the
+  deadline, set once at startup), `PUT /api/me/keys` `move`, `POST /api/me/migrated`, and `POST /api/mail/erase-old`.
+  Mail to a main inbox sealed to keys older than the account's current ones is refused with a 409.
+- **Notice:** one push (and ntfy) message to everyone when the server first sets the deadline, and a banner for
+  accounts that moved, until dismissed.
+- **Limits:** measured with suite 2: a share is about 34 KB, a 6-person roster message about 47 KB (both under the
+  64 KB `MAX_MAIL`), and a public post's body about 6.5 KB (under 16 KB), so those stay. `MAX_SEALED` is 3 MB (vaults
+  hold each contact's keys) and the request body limit 4 MB. One known limit: the 60 messages an hour a sender may
+  send to one inbox caps a roster at about 360 people an hour, which only a rekey of a very large plan reaches.
 
 This document plans how Bored moves from P-256 to hybrid post-quantum cryptography, and sets up the format so the
 next move is a configuration change plus new code, not another redesign. It's for contributors and people running a

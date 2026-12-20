@@ -122,7 +122,9 @@ Why these choices:
   doing one job.
 - **Contacts' keys are pinned on first use.** The first time the app needs a contact's keys it asks the server
   (`POST /api/keys`) and saves the answer in the vault. After that, it uses the saved keys, and a `hello` or share
-  whose keys don't match is ignored, so the server can't quietly swap them later.
+  whose keys don't match is ignored, so the server can't quietly swap them later. The one exception is a move to a
+  new suite: saved keys are replaced by new ones only with a transition statement signed by the saved signing key
+  and the new one (`checkTransition` in `public/envelope.js`).
 
 ## 4. Building blocks
 
@@ -210,19 +212,26 @@ people, so each plan also has a **group secret**: 32 random bytes the host's bro
 
 ```mermaid
 flowchart TD
-  G["group secret<br/>32 random bytes, made by the host"] -->|"HKDF 'bored-v1 group key'"| K["group key, AES-256-GCM"]
-  G -->|"HKDF 'bored-v1 group inbox'"| I["group inbox token<br/>(everyone in the group reads and writes it)"]
-  G -->|"sent in a 'group' message"| C["each member's channel,<br/>with members: [{ guid, chat, sign, inbox }]"]
+  G["group secret<br/>32 random bytes, made by the host"] -->|"HKDF '&lt;tag&gt; group key'"| K["group key, AES-256-GCM"]
+  G -->|"HKDF '&lt;tag&gt; group inbox'"| I["group inbox token<br/>(everyone in the group reads and writes it)"]
+  G -->|"sent in a 'group' message"| C["each member's channel,<br/>with members: [{ guid, inbox, fp }]"]
+  R["roster messages<br/>(members' keys, from the host)"] --> I
 ```
 
 - **Handing it out.** The host sends `group { secret, members }` over each member's channel. `members` lists each
-  person's GUID and public keys, taken from their `hello` (which the host already checked against their keys). The
-  host sends it again, with the same secret, when someone new joins or says hello.
+  person's GUID, main inbox, and a fingerprint of their keys (SHA-256 over both key IDs), taken from their `hello`
+  (which the host already checked against their keys). The keys themselves, about 5 KB a person in suite 2, would make
+  the list too big for a large plan. The host posts them once to the group's inbox instead, in `roster` messages, and
+  members take a roster's keys for someone only if they match that person's fingerprint. A roster needs no signature
+  of its own. The host sends `group` again, with the same secret, when someone new joins or says hello.
+- **Suites.** A group secret is labeled with the suite the host's browser writes (`2.…`), and so is what's sealed with
+  it. The HKDF labels name the suite's tag (`bored-v1` for suite 1). A secret that went over a channel in an older
+  suite is replaced once everyone in the plan is on a channel in its suite.
 - **Signed messages.** Everyone in the group holds the same key, so the key alone can't say who wrote a message. Each
   message is `{ m, sig }`: the message JSON as text, and an ECDSA signature over it (kind `group`) together with a
   hash of the group secret, so it can't be replayed into another group. Members check it with the sender's keys:
-  a contact's pinned keys first, otherwise the keys in `members`. A message that doesn't check out is dropped.
-- **No key lookups.** Members get each other's keys from the host's `members` list instead of asking the server
+  a contact's pinned keys first, otherwise the keys matched to `members`. A message that doesn't check out is dropped.
+- **No key lookups.** Members get each other's keys from the host (`members` and the roster) instead of asking the server
   (`POST /api/keys` needs a session). Asking would tell the server who's in a plan together.
 - **Leaving.** When anyone who had the current secret is no longer in the plan (they dropped out, or the host took
   back their yes), the host's browser makes a new secret and sends it only to the people still in. They write with

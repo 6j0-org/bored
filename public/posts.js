@@ -52,20 +52,25 @@
 //
 // Group chats: everyone in a plan (the host, and everyone accepted or there) chats in one group. The host's browser
 // makes the group's secret and sends it to each of them in a `group` message on their channel, with members:
-// [{ guid, chat, sign, inbox }] for everyone in it it knows, from their hellos (checked against their keys). Members
-// check each other's messages with those keys (a contact's saved keys come first), so nobody has to ask the server
-// for them, which would tell it who's in a plan together. It sends it again when someone new joins (the same secret, new
+// [{ guid, inbox, fp }] for everyone in it it knows, from their hellos (checked against their keys). fp is a
+// fingerprint of their chat and signing keys (keysFingerprint in public/suites.js): the keys themselves are too big to
+// list for a large plan, so the host posts them once to the group's inbox, in `roster` messages, and members take a
+// roster's keys for someone only if they match the fingerprint here. Members check each other's messages with those
+// keys (a contact's saved keys come first), so nobody has to ask the server for them, which would tell it who's in a
+// plan together. (Older `group` messages listed the keys themselves.) It sends it again when someone new joins (the same secret, new
 // members), and when anyone who had it isn't in the plan any more, it makes a new secret and sends that only to the
 // people still in it, so they can't read what's said after (planGroup). A channel's newest `group` is the one to write
 // to; earlier secrets still open what was said with them. The group's messages are in its own inbox, signed by
 // their sender (public/envelope.js), and the mail loader checks the signatures before replayGroup sees them:
+//   roster     { guid, id, at, members: [{ guid, chat, sign, inbox }] }: members' keys, from the host (the mail loader
+//              keeps the ones that match a fingerprint, and replayGroup skips it)
 //   chat       { guid, id, at, text }
 //   edit       { guid, id, at, of, text }: of is the id of one of the sender's own chat messages, whose text it replaces
 //   delete     { guid, id, at, of }: deletes one of the sender's own chat messages for everyone (the line stays, with
 //              no text); a deleted message can't be edited
 
 import { parseWhen, occurrenceOver, nextOccurrence } from './when.js';
-import { sameKey, cleanKey, keyId } from './suites.js';
+import { sameKey, cleanKey, keyId, keysFingerprint, unlabel } from './suites.js';
 
 export const POST_STATUSES = ['open', 'full', 'past', 'cancelled'];
 export const LIVE = ['open', 'full'];
@@ -86,7 +91,7 @@ const SENDER = {
   // after them looks like it follows a gap, but they change nothing (apply ignores them).
   chat: 'both', edit: 'both', delete: 'both',
 };
-const SECRET_RE = /^[A-Za-z0-9_-]{43}$/;
+const SECRET_RE = /^(?:[1-9][0-9]{0,2}\.)?[A-Za-z0-9_-]{43}$/; // a channel or group secret, maybe labeled with its suite
 
 const isPost = (p) => p && typeof p.pid === 'string' && p.pid && Number.isInteger(p.v) && p.v > 0 && POST_STATUSES.includes(p.status);
 
@@ -193,8 +198,16 @@ function apply(st, m) {
 
 // ---------- group chats ----------
 
-// A group's members: [{ guid, chat, sign, inbox }], one per GUID, in GUID order.
+// A group's members as a `group` message lists them: [{ guid, inbox, fp }], one per GUID, in GUID order. Takes either
+// that or people with their keys ({ guid, chat, sign, inbox }, as hellos and older `group` messages have them).
+const FP_RE = /^[A-Za-z0-9_-]{43}$/;
+const memberFp = (p) => (cleanKey(p.chat) && cleanKey(p.sign) ? keysFingerprint(p.chat, p.sign) : (typeof p.fp === 'string' && FP_RE.test(p.fp) ? p.fp : null));
 export const cleanMembers = (list) => [...new Map((Array.isArray(list) ? list : [])
+  .filter(p => p && typeof p.guid === 'string' && memberFp(p))
+  .map(p => [p.guid, { guid: p.guid, inbox: typeof p.inbox === 'string' ? p.inbox : null, fp: memberFp(p) }]))
+  .values()].sort((a, b) => a.guid.localeCompare(b.guid));
+// People with their keys: [{ guid, chat, sign, inbox }], one per GUID, in GUID order (for a group's roster).
+export const fullMembers = (list) => [...new Map((Array.isArray(list) ? list : [])
   .filter(p => p && typeof p.guid === 'string' && cleanKey(p.chat) && cleanKey(p.sign))
   .map(p => [p.guid, { guid: p.guid, chat: cleanKey(p.chat), sign: cleanKey(p.sign), inbox: typeof p.inbox === 'string' ? p.inbox : null }]))
   .values()].sort((a, b) => a.guid.localeCompare(b.guid));
@@ -222,20 +235,27 @@ export function replayGroup(secrets, groupMail = {}) {
   return lines;
 }
 
-// What the host's browser should send for one post's group chat, if anything: null, or { rekey, members, chs }.
+// What the host's browser should send for one post's group chat, if anything: null, or { rekey, members, roster, chs }.
+// roster: everyone in members with their keys, for the group's roster messages.
 // In it: the host and everyone accepted or there. members: their keys, as far as known (host: mine, { guid, chat,
 // sign, inbox }; everyone else's from their hello). rekey: make a new secret,
 // since someone who had the current one isn't in it any more (or there's none yet). chs: the channels to send the
 // group to: all of them for a new secret, otherwise the ones whose newest group isn't the current one with these
-// members. current: the host's newest { secret, members }, from the vault.
+// members. current: the host's newest { secret, members, weak? }, from the vault.
+// A secret is also replaced once everyone in it is on a channel in its suite or newer, if it's in an older suite than
+// theirs or was ever sent over a channel in an older one (weak), as during a move to a new suite
+// (docs/crypto-migration.md, 6.4): what's said after is then sealed with a secret only the newer suite carried.
+const suiteOf = (secret) => unlabel(String(secret)).suite;
 export function planGroup(reqs, host, current) {
   const inIt = reqs.filter(r => r.status === 'accepted' || r.status === 'attended');
   if (!inIt.length) return null;
-  const members = cleanMembers([host, ...inIt.map(r => r.hello.attendee)]);
+  const roster = fullMembers([host, ...inIt.map(r => r.hello.attendee)]), members = cleanMembers(roster);
   const leaked = current && reqs.some(r => !inIt.includes(r) && r.groups.some(g => g.secret === current.secret));
-  if (!current || leaked) return { rekey: true, members, chs: inIt.map(r => r.id) };
+  const newest = Math.min(...inIt.map(r => suiteOf(r.id)));
+  const outgrown = current && (current.weak ? newest >= suiteOf(current.secret) : newest > suiteOf(current.secret));
+  if (!current || leaked || outgrown) return { rekey: true, members, roster, chs: inIt.map(r => r.id) };
   const chs = inIt.filter(r => r.group?.secret !== current.secret || !sameMembers(r.group.members, members)).map(r => r.id);
-  return chs.length || !sameMembers(cleanMembers(current.members), members) ? { rekey: false, members, chs } : null;
+  return chs.length || !sameMembers(cleanMembers(current.members), members) ? { rekey: false, members, roster, chs } : null;
 }
 
 // The next message for my side of a channel: fills in n, seen, id, and at.
@@ -282,7 +302,7 @@ export function nextMessage(channelMessages, role, fields) {
 //             and its group chat (group: my newest { secret, members } for it, chat: replayGroup);
 //             from is the GUID of a contact who said who they are when they asked (the loader checks it), else null
 //   todo:     what the host's browser should send: { type: 'promote', ch }, { type: 'status', pid, status },
-//             { type: 'group', pid, rekey, members, chs } (see planGroup),
+//             { type: 'group', pid, rekey, members, roster, chs } (see planGroup),
 //             { type: 'next', pid, when_text, end_text } (post a series' next date: see "Series" above), and
 //             { type: 'happened', ch } (someone still in a series date that's been followed by the next one, or in
 //             a one-time post whose date is over)

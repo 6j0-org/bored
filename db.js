@@ -187,6 +187,16 @@ const MIGRATIONS = [
   `ALTER TABLE mail ADD COLUMN suite INTEGER NOT NULL DEFAULT 1;
    ALTER TABLE public_posts ADD COLUMN suite INTEGER NOT NULL DEFAULT 1;
    CREATE INDEX idx_mail_suite ON mail(suite);`,
+  // 9. Moving an account to a new suite (docs/crypto-migration.md): the chat_ and sign_ columns hold its newest keys,
+  // and old_ the ones it moved from, until the migration's deadline, so its other devices can still open old mail.
+  // key_transition is the signed statement its contacts check before saving the new keys (public/envelope.js).
+  // migrated_at is when its browser finished what it could do alone.
+  `ALTER TABLE users ADD COLUMN old_chat_pubkey TEXT;
+   ALTER TABLE users ADD COLUMN old_chat_privkey TEXT;
+   ALTER TABLE users ADD COLUMN old_sign_pubkey TEXT;
+   ALTER TABLE users ADD COLUMN old_sign_privkey TEXT;
+   ALTER TABLE users ADD COLUMN key_transition TEXT;
+   ALTER TABLE users ADD COLUMN migrated_at TEXT;`,
 ];
 
 function migrate() {

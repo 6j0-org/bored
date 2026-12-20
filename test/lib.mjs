@@ -1,7 +1,7 @@
 // Shared helpers for the server and browser tests. test/run.mjs starts a demo-mode server and passes its address in
 // TEST_BASE, and a scratch directory in TEST_TMP.
 import { spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -30,8 +30,11 @@ export function client() {
 }
 
 // A separate copy of public/ for each person, so each gets its own module state (keys, vault, and mail), as two
-// browsers would.
+// browsers would. The copies find npm packages (public/suites.js imports @noble/post-quantum) through a link to the
+// project's node_modules from the scratch directory, where Node looks for them.
+const ROOT = new URL('..', import.meta.url).pathname;
 export async function copyApp(name) {
+  try { symlinkSync(join(ROOT, 'node_modules'), join(TMP, 'node_modules'), 'dir'); } catch (e) { if (e.code !== 'EEXIST') throw e; }
   const dir = join(TMP, 'people', name);
   rmSync(dir, { recursive: true, force: true }); mkdirSync(dir, { recursive: true });
   cpSync(PUBLIC, dir, { recursive: true });

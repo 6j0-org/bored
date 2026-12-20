@@ -12,18 +12,19 @@ const read = async () => (await (await fetch(BASE + '/api/mail/read', {
 })).json()).mail[0].map(m => m.body);
 const bad = (status) => (e) => e.status === status;
 
-// Mail: unlabeled and suite 1 are taken; suites the server doesn't read are refused, whole batches at once.
+// Mail (to an inbox that belongs to no account): unlabeled, suite 1, and suite 2 are taken; suites the server doesn't read are refused, whole batches at once.
 await a.api('/api/mail', { method: 'POST', body: { inbox, body: 'aaaa.bbbb' } });
 await a.api('/api/mail', { method: 'POST', body: { inbox, body: '1.aaaa.bbbb' } });
-await assert.rejects(a.api('/api/mail', { method: 'POST', body: { inbox, body: '2.aaaa.bbbb' } }), bad(400), 'suite 2');
+await a.api('/api/mail', { method: 'POST', body: { inbox, body: '2.aaaa.bbbb' } });
+await assert.rejects(a.api('/api/mail', { method: 'POST', body: { inbox, body: '9.aaaa.bbbb' } }), bad(400), 'suite 9');
 await assert.rejects(a.api('/api/mail', { method: 'POST', body: { inbox, body: '999.aaaa.bbbb' } }), bad(400), 'suite 999');
 await assert.rejects(a.api('/api/mail', { method: 'POST', body: { batch: [{ inbox, body: 'cccc.dddd' }, { inbox, body: '7.eeee.ffff' }] } }), bad(400));
-assert.deepEqual(await read(), ['aaaa.bbbb', '1.aaaa.bbbb'], 'nothing from a refused batch was stored');
+assert.deepEqual(await read(), ['aaaa.bbbb', '1.aaaa.bbbb', '2.aaaa.bbbb'], 'nothing from a refused batch was stored');
 
 // Encrypted values (the vault here): the same rules.
 const vault = await a.api('/api/vault');
 const iv = 'A'.repeat(16);
-await assert.rejects(a.api('/api/vault', { method: 'PUT', body: { data: `2.${iv}.xyz`, version: vault.version } }), bad(400), 'vault in suite 2');
+await assert.rejects(a.api('/api/vault', { method: 'PUT', body: { data: `9.${iv}.xyz`, version: vault.version } }), bad(400), 'vault in suite 9');
 await assert.rejects(a.api('/api/vault', { method: 'PUT', body: { data: `${iv}x.xyz`, version: vault.version } }), bad(400), 'bad IV');
 
 // Keys: an account's new keys must be valid, and from the suite new keys are made with. The key is checked before
@@ -31,10 +32,11 @@ await assert.rejects(a.api('/api/vault', { method: 'PUT', body: { data: `${iv}x.
 const register = (chatPubkey) => a.api('/api/demo/register', { method: 'POST', body: { chatPubkey, chatPrivkey: `${iv}.xyz`, vault: `${iv}.xyz` } });
 await assert.rejects(register({ s: 2, pk: 'abc' }), bad(400), 'a chat key from suite 2');
 const mine = await a.api('/api/me/keys');
-assert.ok(mine.signPubkey && !('s' in mine.signPubkey), 'suite 1 signing keys stay JWKs');
-await assert.rejects(register({ ...mine.signPubkey, y: mine.signPubkey.x }), bad(400), 'not a point on the curve');
+assert.equal(mine.signPubkey?.s, 2, 'new accounts get suite 2 keys');
+await assert.rejects(register({ kty: 'EC', crv: 'P-256', x: 'AAAA', y: 'AAAA' }), bad(400), 'not a point on the curve');
+await assert.rejects(register({ s: 9, pk: 'abc' }), bad(400), 'a suite the server does not read');
 const putSign = (signPubkey) => a.api('/api/me/keys', { method: 'PUT', body: { signPubkey, signPrivkey: `${iv}.xyz` } });
-await assert.rejects(putSign({ s: 2, pk: 'abc' }), bad(400), 'a signing key from suite 2');
+await assert.rejects(putSign({ s: 2, pk: 'abc' }), bad(400), 'a broken suite 2 signing key');
 await assert.rejects(putSign(mine.signPubkey), bad(409), 'a good key, but the account has one');
 
 // Public posts: still signed and checked as before (the server now verifies with public/envelope.js).
@@ -45,7 +47,7 @@ const pub = await (await fetch(BASE + '/api/public/read', {
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ after: 0, pids: [post.pid] }),
 })).json();
 const record = pub.posts.find(r => JSON.parse(r.body).pid === post.pid);
-assert.ok(record && !('s' in record.signer), 'a suite 1 post, signed with a JWK');
+assert.equal(record?.signer.s, 2, 'a suite 2 post');
 // Re-publishing it with a forged signature is refused.
 const forged = { ...record, body: record.body.replace('Suites test', 'Forged test') };
 await assert.rejects(a.api('/api/public', { method: 'PUT', body: { record: { ...forged, body: forged.body.replace(/"v":\d+/, '"v":99') } } }), bad(400));

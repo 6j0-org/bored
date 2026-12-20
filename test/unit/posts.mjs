@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { derive, replayChannel, orderChannel, nextMessage, replayGroup, planGroup, MAX_GUESTS_LIMIT, MAX_GUEST_NAME } from '../../public/posts.js';
+import { derive, replayChannel, orderChannel, nextMessage, replayGroup, planGroup, cleanMembers, fullMembers, MAX_GUESTS_LIMIT, MAX_GUEST_NAME } from '../../public/posts.js';
 
 const HOST = { x: 'hx', y: 'hy' }, GUEST = { x: 'gx', y: 'gy' }, OTHER = { x: 'ox', y: 'oy' };
 const post = (pid, v, extra = {}) => ({ pid, v, kind: 'public', status: 'open', title: pid, max_attendees: null, ...extra });
@@ -14,6 +14,8 @@ function channel(pid, note = '', joinExtra = {}) {
 const KEY = (x, y = x) => ({ kty: 'EC', crv: 'P-256', x, y });
 const ID = (id) => ({ guid: id, chat: KEY(id), sign: KEY(id), inbox: id + '-inbox' });
 const SECRET = (c) => c.repeat(43);
+// planGroup's answer: members as a group message lists them (fingerprints), and the roster with their keys.
+const PLAN = (rekey, people, chs) => ({ rekey, members: cleanMembers(people), roster: fullMembers(people), chs });
 const guests = (n) => ({ type: 'guests', guests: Array(n).fill('') });
 
 // 1. join → accept → hello both ways → happened.
@@ -251,7 +253,12 @@ for (const [interest, want] of [[0, 0], [4, 4], [5, 5], [6, null], [-1, null], [
   c.send('host', { type: 'group', secret: 'short', members: [] });                    // not a secret
   assert.equal(c.state().group, null);
   c.send('host', { type: 'group', secret: SECRET('a'), members: [ID('h'), { guid: 'junk' }, ID('g')] });
-  assert.deepEqual(c.state().group, { secret: SECRET('a'), members: [ID('g'), ID('h')] }, 'members without keys are dropped, in GUID order');
+  assert.deepEqual(c.state().group, { secret: SECRET('a'), members: cleanMembers([ID('g'), ID('h')]) }, 'members without keys are dropped, in GUID order');
+  // A list of fingerprints (as group messages send them now) is the same list.
+  const fps = cleanMembers([ID('g'), ID('h')]);
+  assert.deepEqual(cleanMembers(fps.map(({ guid, inbox, fp }) => ({ guid, inbox, fp }))), fps);
+  assert.ok(fps.every(m => !('chat' in m) && /^[A-Za-z0-9_-]{43}$/.test(m.fp)), 'no keys in it, only fingerprints');
+  assert.deepEqual(cleanMembers([{ guid: 'x', fp: 'short' }]), [], 'not a fingerprint');
   c.send('host', { type: 'group', secret: SECRET('c'), members: [ID('h')] });
   c.send('host', { type: 'happened' });
   c.send('host', { type: 'group', secret: SECRET('d'), members: [ID('h')] });          // still in after it happened
@@ -286,19 +293,19 @@ for (const [interest, want] of [[0, 0], [4, 4], [5, 5], [6, null], [-1, null], [
   const HOSTK = ID('h');
   const req = (id, status, hello, group) => ({ id, status, hello: { attendee: hello ? ID(hello) : null }, group, groups: group ? [group] : [] });
   assert.equal(planGroup([req('c1', 'pending')], HOSTK, null), null, 'nobody in it yet');
-  assert.deepEqual(planGroup([req('c1', 'accepted')], HOSTK, null), { rekey: true, members: [HOSTK], chs: ['c1'] });
-  const cur = { secret: SECRET('a'), members: [HOSTK] };
+  assert.deepEqual(planGroup([req('c1', 'accepted')], HOSTK, null), PLAN(true, [HOSTK], ['c1']));
+  const cur = { secret: SECRET('a'), members: cleanMembers([HOSTK]) };
   // c1 has it; their hello arrives: same secret, new members, to c1.
   let g = planGroup([req('c1', 'accepted', 'g1', cur)], HOSTK, cur);
-  assert.deepEqual(g, { rekey: false, members: [ID('g1'), HOSTK], chs: ['c1'] });
+  assert.deepEqual(g, PLAN(false, [ID('g1'), HOSTK], ['c1']));
   const cur2 = { secret: SECRET('a'), members: g.members }, have = { ...cur2 };
   assert.equal(planGroup([req('c1', 'accepted', 'g1', have)], HOSTK, cur2), null, 'up to date');
   // c2 joins: everyone gets the new members.
   g = planGroup([req('c1', 'accepted', 'g1', have), req('c2', 'accepted', 'g2')], HOSTK, cur2);
-  assert.deepEqual(g, { rekey: false, members: [ID('g1'), ID('g2'), HOSTK], chs: ['c1', 'c2'] });
+  assert.deepEqual(g, PLAN(false, [ID('g1'), ID('g2'), HOSTK], ['c1', 'c2']));
   // c1 leaves after having it: a new secret, to c2 only.
   g = planGroup([req('c1', 'withdrawn', 'g1', have), req('c2', 'accepted', 'g2', have)], HOSTK, cur2);
-  assert.deepEqual(g, { rekey: true, members: [ID('g2'), HOSTK], chs: ['c2'] });
+  assert.deepEqual(g, PLAN(true, [ID('g2'), HOSTK], ['c2']));
   // Someone who never had it (declined before) doesn't need a new one.
   assert.equal(planGroup([req('c1', 'accepted', 'g1', have), req('c3', 'declined')], HOSTK, cur2), null);
 }
@@ -311,7 +318,7 @@ for (const [interest, want] of [[0, 0], [4, 4], [5, 5], [6, null], [-1, null], [
   const me = { ...ID('h'), sign: HOST }, meK = { ...me, sign: KEY(HOST.x, HOST.y) };
   const input = { me, posts: [{ post: post('pq', 1), signer: HOST }], channels: [{ id: 'k', role: 'host', opened: 1, messages: c.msgs }] };
   let r = derive(input);
-  assert.deepEqual(r.todo.filter(t => t.type === 'group'), [{ type: 'group', pid: 'pq', rekey: true, members: [ID('g1'), meK], chs: ['k'] }]);
+  assert.deepEqual(r.todo.filter(t => t.type === 'group'), [{ type: 'group', pid: 'pq', ...PLAN(true, [ID('g1'), meK], ['k']) }]);
   const groups = { pq: [{ secret: SECRET('a'), members: [ID('g1'), meK] }] };
   c.send('host', { type: 'group', secret: SECRET('a'), members: [ID('g1'), meK] });
   const groupMail = { [SECRET('a')]: [{ type: 'chat', guid: 'g1', id: 'x', at: 5, text: 'hi all' }] };

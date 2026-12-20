@@ -11,7 +11,9 @@
 // - Each account also has a *signing key*, encrypted with the vault key like the chat key, which signs public posts
 //   and tells people who sent a message when that should be known.
 // - Which algorithms the chat and signing keys use depends on their suite (public/suites.js): suite 1 is ECDH and
-//   ECDSA P-256.
+//   ECDSA P-256, suite 2 hybrid post-quantum. When Bored moves to a new suite (docs/crypto-migration.md), the first
+//   device to open it makes new keys and signs a transition statement with the old and new signing keys; the old keys
+//   stay (keys.old) until the migration's deadline, to open what was sent to them.
 //
 // Every encrypted value is "iv.ciphertext" in base64url (12-byte IV, AES-GCM).
 //
@@ -24,8 +26,11 @@
 
 import * as env from './envelope.js';
 import { b64u, cleanKey, seal, openBytes, openText, newInboxToken, inboxIdOf } from './envelope.js';
-import { handle, newChatKey, loadChatKey, newSignKey, loadSignKey } from './suites.js';
-export { b64u, newInboxToken, inboxIdOf, channelOf, sealChannel, openChannel, openRecord, verify, helloText, groupOf, openGroup, newGroupSecret } from './envelope.js';
+import { handle, suiteOfKey, sameKey, newChatKey, loadChatKey, newSignKey, loadSignKey } from './suites.js';
+export {
+  b64u, newInboxToken, inboxIdOf, channelOf, sealChannel, openChannel, openRecord, verify, helloText, groupOf, openGroup, newGroupSecret,
+  secretSuite, secretHash, moveProof, checkMoveProof, checkTransition,
+} from './envelope.js';
 
 const subtle = crypto.subtle;
 const te = new TextEncoder(), td = new TextDecoder();
@@ -56,9 +61,11 @@ async function idbDo(mode, fn) {
   });
 }
 
-// { guid, vaultKey, chatKey, chatPub, signKey, signPub, inboxId }: vaultKey is a non-extractable CryptoKey, chatKey
-// and signKey private key handles (public/suites.js), chatPub and signPub public keys. signKey, signPub, and inboxId
-// are filled in by ensureKeys().
+// { guid, vaultKey, chatKey, chatPub, signKey, signPub, inboxId, old, migration, migratedAt }: vaultKey is a
+// non-extractable CryptoKey, chatKey and signKey private key handles (public/suites.js), chatPub and signPub public
+// keys. The rest are filled in by ensureKeys(): old is { chatKey, chatPub, signKey, signPub } for the keys this account
+// moved from, until the migration's deadline (else null); migration is the server's { to, deadline } (or null), and
+// migratedAt when this account finished moving.
 let keys = null;
 const saveKeys = async () => { try { await idbDo('readwrite', s => s.put(keys, 'session')); } catch {} };
 
@@ -67,12 +74,15 @@ export async function loadKeys(guid) {
     const k = await idbDo('readonly', s => s.get('session'));
     keys = k && k.guid === guid ? k : null;
     // Sessions saved before suites hold bare suite 1 CryptoKeys.
-    if (keys) { keys.chatKey = handle(keys.chatKey); if (keys.signKey) keys.signKey = handle(keys.signKey); }
+    if (keys) {
+      keys.chatKey = handle(keys.chatKey); if (keys.signKey) keys.signKey = handle(keys.signKey);
+      if (keys.old) { keys.old.chatKey = handle(keys.old.chatKey); if (keys.old.signKey) keys.old.signKey = handle(keys.old.signKey); }
+    }
   } catch { keys = null; }
   return Boolean(keys);
 }
 export async function clearKeys() {
-  keys = null; env.clearChannelCache();
+  keys = null; keysChecked = false; env.clearChannelCache();
   try { await idbDo('readwrite', s => s.delete('session')); } catch {}
 }
 
@@ -88,11 +98,12 @@ async function installKeys(guid, kek, wrappedKey, chatPrivkey) {
 // ---------- account flows ----------
 // Each takes the app's api(path, opts) helper.
 
-// New account: make a vault key and chat key pair, wrap the vault key with kek, POST everything to path.
-async function registerAccount(api, path, kek, extra) {
+// New account: make a vault key and chat key pair, wrap the vault key with kek, POST everything to path. suite is for
+// tests, which make accounts as they were before a migration (the demo server takes any suite it reads).
+async function registerAccount(api, path, kek, extra, suite = undefined) {
   const raw = crypto.getRandomValues(new Uint8Array(32));
   const vaultKey = await subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
-  const chat = await newChatKey();
+  const chat = await newChatKey(suite);
   const res = await api(path, { method: 'POST', body: {
     ...extra,
     wrappedKey: await seal(kek, raw),
@@ -109,8 +120,11 @@ async function registerAccount(api, path, kek, extra) {
 // After any sign-in or reload, once the vault is loaded: make sure this browser has the signing key, its own chat
 // public key, and a main inbox. Accounts made before these existed get them here, once: the server keeps the first
 // signing key and inbox any device uploads, and the vault keeps the first inbox token.
-export async function ensureKeys(api) {
-  if (keys.chatPub && keys.signKey && keys.inboxId && vault.data.inbox) return;
+// Once per page, it also checks the keys with the server: during a migration it moves the account to the new suite
+// (moveKeys), and it picks up keys another device moved to. move: false leaves the move out (for tests).
+let keysChecked = false;
+export async function ensureKeys(api, { move = true } = {}) {
+  if (keysChecked && keys.chatPub && keys.signKey && keys.inboxId && vault.data.inbox) return;
   let mine = await api('/api/me/keys');
   const put = async (body) => {
     try { await api('/api/me/keys', { method: 'PUT', body }); }
@@ -118,13 +132,30 @@ export async function ensureKeys(api) {
     mine = await api('/api/me/keys');
   };
   if (!mine.signPrivkey) {
-    const k = await newSignKey();
+    const k = await newSignKey(suiteOfKey(mine.chatPubkey)); // the chat key's suite: a migration moves both together
     await put({ signPubkey: k.pub, signPrivkey: await seal(keys.vaultKey, k.secret) });
+  }
+  if (move && mine.migration && suiteOfKey(mine.chatPubkey) < mine.migration.to) {
+    await moveKeys(api, mine);
+    mine = await api('/api/me/keys');
+  }
+  // This browser's chat key is the server's current one, unless another device moved the account since it was saved.
+  if (!keys.chatPub || !sameKey(keys.chatPub, mine.chatPubkey)) {
+    const chat = await loadChatKey(await openText(keys.vaultKey, mine.chatPrivkey));
+    keys.chatKey = chat.key; keys.chatPub = chat.pub;
+    env.clearChannelCache();
   }
   const { key, pub } = await loadSignKey(await openText(keys.vaultKey, mine.signPrivkey));
   keys.signKey = key;
   keys.signPub = pub;
-  keys.chatPub ||= cleanKey(mine.chatPubkey);
+  keys.old = null;
+  if (mine.old?.chatPrivkey) {
+    const chat = await loadChatKey(await openText(keys.vaultKey, mine.old.chatPrivkey));
+    const sign = mine.old.signPrivkey ? await loadSignKey(await openText(keys.vaultKey, mine.old.signPrivkey)) : null;
+    keys.old = { chatKey: chat.key, chatPub: chat.pub, signKey: sign?.key ?? null, signPub: sign?.pub ?? null };
+  }
+  keys.migration = mine.migration || null;
+  keys.migratedAt = mine.migratedAt || null;
 
   // The token goes into the vault before its ID goes to the server, so it can't be lost in between.
   if (!vault.data.inbox) await vault.update(api, (d) => { d.inbox ||= newInboxToken(); });
@@ -134,6 +165,37 @@ export async function ensureKeys(api) {
     await put({ inboxId });
   }
   keys.inboxId = inboxId;
+  keysChecked = true;
+  await saveKeys();
+}
+
+// Move this account to the migration's suite (docs/crypto-migration.md, 6.1): new chat and signing keys, their private
+// halves sealed with the vault key, and a transition statement signed by the old signing key and the new one, which
+// the server checks and hands to contacts. Another device may be first (409): then its keys are the ones to load.
+async function moveKeys(api, mine) {
+  const to = mine.migration.to;
+  const oldSign = await loadSignKey(await openText(keys.vaultKey, mine.signPrivkey));
+  const chat = await newChatKey(to), sign = await newSignKey(to);
+  const transition = await env.signTransition(keys.guid, { chat: mine.chatPubkey, sign: mine.signPubkey }, oldSign.key,
+    { chat: chat.pub, sign: sign.pub }, sign.key);
+  try {
+    await api('/api/me/keys', { method: 'PUT', body: { move: {
+      chatPubkey: chat.pub, chatPrivkey: await seal(keys.vaultKey, chat.secret),
+      signPubkey: sign.pub, signPrivkey: await seal(keys.vaultKey, sign.secret), transition,
+    } } });
+  } catch (e) { if (e.status !== 409) throw e; }
+}
+
+// For tests: check the keys with the server again on the next ensureKeys(), as a new page load would.
+export const recheckKeys = () => { keysChecked = false; };
+
+// The migration to a new suite, as this browser knows it: { to, deadline, migratedAt, old: { chat, sign } | null }, or
+// null when there's none.
+export const migrationState = () => (keys?.migration ? { ...keys.migration, migratedAt: keys.migratedAt, old: keys.old ? { chat: keys.old.chatPub, sign: keys.old.signPub } : null } : null);
+// Tell the server this account finished moving (docs/crypto-migration.md, 6.5).
+export async function markMigrated(api) {
+  await api('/api/me/migrated', { method: 'POST' });
+  keys.migratedAt = new Date().toISOString();
   await saveKeys();
 }
 
@@ -186,9 +248,9 @@ export async function finishIdSignIn(api) {
 // ---------- demo mode (server DEMO=1) ----------
 // No sign-in: a new account with a random key-encryption key that's thrown away (the server ignores the wrapped key).
 // The keys stay in IndexedDB like after any sign-in; once they're gone, the browser starts over with a new account.
-export async function createDemoAccount(api) {
+export async function createDemoAccount(api, { suite } = {}) {
   const kek = await subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-  const res = await registerAccount(api, '/api/demo/register', kek, {});
+  const res = await registerAccount(api, '/api/demo/register', kek, {}, suite);
   vault.reset({ data: null, version: 0 });
   return res;
 }
@@ -265,6 +327,11 @@ export const sign = (kind, text) => env.sign(keys.signKey, kind, text);
 export const signRecord = (kind, obj) => env.signRecord(me(), kind, obj);
 // identify: true says who it's from (with a signature); otherwise the recipient can't tell.
 export const sealTo = (to, inboxId, msg, { identify = false } = {}) => env.sealTo(to, inboxId, msg, identify ? me() : null);
-export const openSealed = (body, inboxId) => env.openSealed(body, inboxId, me());
+// Mail sealed to the keys this account moved from still opens with them, until the migration's deadline.
+export async function openSealed(body, inboxId) {
+  const opened = await env.openSealed(body, inboxId, me());
+  if (opened || !keys.old) return opened;
+  return env.openSealed(body, inboxId, { ...myPublicKeys(), chat: keys.old.chatPub, chatKey: keys.old.chatKey });
+}
 // A group chat message, signed by me (see "group chats" in public/envelope.js).
 export const sealGroup = (secret, msg) => env.sealGroup(secret, keys.signKey, msg);

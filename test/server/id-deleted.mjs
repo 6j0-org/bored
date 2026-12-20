@@ -3,8 +3,8 @@
 // in 6j0 mode (the shared test server is a demo), against a stand-in ID server that only serves its JWKS.
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { generateKeyPairSync, generateKeyPair, randomBytes, sign } from 'node:crypto';
-import { promisify } from 'node:util';
+import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { newChatKey } from '../../public/suites.js';
 import { join } from 'node:path';
 import { TMP } from '../lib.mjs';
 import { listen, startServer } from '../spawn.mjs';
@@ -39,10 +39,9 @@ try {
   const nonce = randomBytes(16).toString('base64url');
   const login = await post('/api/id/login', { token: token({ sub: 'sub-1', nonce }), nonce });
   assert.ok(login.data.setup, login.data.error);
-  const { publicKey: chat } = await promisify(generateKeyPair)('ec', { namedCurve: 'P-256' });
-  const { x, y } = chat.export({ format: 'jwk' });
+  const { pub: chatPubkey } = await newChatKey(); // a key from the suite new accounts are made with
   const blob = () => `${randomBytes(12).toString('base64url')}.${randomBytes(40).toString('base64url')}`;
-  const reg = await post('/api/id/register', { setup: login.data.setup, wrappedKey: blob(), chatPubkey: { kty: 'EC', crv: 'P-256', x, y }, chatPrivkey: blob(), vault: blob() });
+  const reg = await post('/api/id/register', { setup: login.data.setup, wrappedKey: blob(), chatPubkey, chatPrivkey: blob(), vault: blob() });
   assert.equal(reg.status, 200, reg.data.error);
   const me = await fetch(BASE + '/api/me', { headers: { Cookie: reg.cookie } });
   assert.equal(me.status, 200, 'signed in');
@@ -52,7 +51,7 @@ try {
   const meOf = async (cookie) => (await fetch(BASE + '/api/me', { headers: { Cookie: cookie } })).json();
   const nu = randomBytes(16).toString('base64url');
   const loginU = await post('/api/id/login', { token: token({ sub: 'sub-unsaved', nonce: nu, saved: false }), nonce: nu });
-  const regU = await post('/api/id/register', { setup: loginU.data.setup, wrappedKey: blob(), chatPubkey: { kty: 'EC', crv: 'P-256', x, y }, chatPrivkey: blob(), vault: blob() });
+  const regU = await post('/api/id/register', { setup: loginU.data.setup, wrappedKey: blob(), chatPubkey, chatPrivkey: blob(), vault: blob() });
   assert.equal(regU.status, 200, regU.data.error);
   const u1 = await meOf(regU.cookie);
   assert.equal(u1.idUnsaved, true, 'unsaved');

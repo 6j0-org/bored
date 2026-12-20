@@ -272,11 +272,14 @@ of. Everything else happens in the browser: filtering Discover, who's in, the wa
 
 - **Accounts** are a server-assigned GUID. Bored never stores a name, email, or password: signing in is the 6j0.org
   ID server's job (see below).
-- **Keys.** Each account has an ECDH P-256 *chat key* and an ECDSA P-256 *signing key*. The private halves are
-  encrypted with the vault key, so your 6j0 ID can unlock them on a new device, and the browser keeps them as
-  non-extractable WebCrypto keys. Which algorithms these are is set by a numbered *suite* (`public/suites.js`), so
-  they can be replaced; Bored is moving off P-256 (`docs/crypto-migration.md`). Each account also has a *main inbox*: a random token only its vault holds; the
-  server files mail under the token's SHA-256.
+- **Keys.** Each account has a *chat key* and a *signing key*. In suite 2, which new accounts get, these are hybrid
+  post-quantum: ML-KEM-1024 with ECDH P-384 (HPKE's MLKEM1024-P384), and ML-DSA-65 with ECDSA P-384 (the composite
+  signature of RFC 10073), from `@noble/post-quantum`. Accounts from before have suite 1 keys (ECDH and ECDSA P-256)
+  and move to suite 2 the next time they open Bored (`docs/crypto-migration.md`). The private halves are encrypted
+  with the vault key, so your 6j0 ID can unlock them on a new device. The browser keeps them as non-extractable
+  WebCrypto keys where the suite allows (the ML-KEM and ML-DSA halves are bytes in IndexedDB). Which algorithms these
+  are is set by a numbered *suite* (`public/suites.js`), so they can be replaced. Each account also has a *main
+  inbox*: a random token only its vault holds; the server files mail under the token's SHA-256.
 - **Mail** (`public/envelope.js`) is built from standard parts, with nothing invented at the crypto layer:
   - *Sealed envelope:* HPKE (RFC 9180; DHKEM(P-256), HKDF-SHA256, AES-128-GCM, in `public/hpke.js`, checked against
     the RFC's test vectors) to the recipient's chat key, the way Nostr's gift wrap (NIP-59) works. HPKE's one-time

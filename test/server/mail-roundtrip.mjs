@@ -63,6 +63,6 @@ assert.deepEqual(h.sender.sign, guest.pub.sign);
 await assert.rejects(guest.api('/api/mail', { method: 'POST', body: { inbox: host.pub.inbox, body: '<script>' } }), e => e.status === 400);
 await assert.rejects(guest.api('/api/mail', { method: 'POST', body: { inbox: 'nope', body: 'a.b' } }), e => e.status === 400);
 await assert.rejects(client()('/api/mail', { method: 'POST', body: { inbox: host.pub.inbox, body: 'a.b' } }), e => e.status === 401);
-const batch = Array.from({ length: 60 }, () => ({ inbox: host.pub.inbox, body: 'a.b' }));
+const batch = Array.from({ length: 60 }, () => ({ inbox: host.pub.inbox, body: '2.a.b' }));
 await assert.rejects(guest.api('/api/mail', { method: 'POST', body: { batch } }), e => e.status === 429, 'per-inbox limit');
 console.log('mail round trip: ok');

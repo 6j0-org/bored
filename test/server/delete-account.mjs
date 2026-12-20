@@ -14,7 +14,7 @@ const read = async (t) => (await (await fetch(BASE + '/api/mail/read', {
 
 const aMain = a.sec.vault.data.inbox, aSide = token(), bSide = token();
 await b.api('/api/mail', { method: 'POST', body: { batch: [
-  { inbox: idOf(aMain), body: 'aaaa.bbbb' }, { inbox: idOf(aSide), body: 'cccc.dddd' }, { inbox: idOf(bSide), body: 'eeee.ffff' },
+  { inbox: idOf(aMain), body: '2.aaaa.bbbb' }, { inbox: idOf(aSide), body: 'cccc.dddd' }, { inbox: idOf(bSide), body: 'eeee.ffff' },
 ] } });
 assert.deepEqual([(await read(aMain)).length, (await read(aSide)).length, (await read(bSide)).length], [1, 1, 1]);
 await a.api('/api/invites', { method: 'POST' });

@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { readFile, stat } from 'node:fs/promises';
@@ -8,7 +8,7 @@ import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { verifyIdToken, verifyDeletionToken, IdTokenError } from './idtoken.js';
 import { postFields } from './public/postfields.js';
 import { WRITE, READ, suiteOfKey, checkKey, sameKey, unlabel } from './public/suites.js';
-import { verify as verifySigned } from './public/envelope.js';
+import { verify as verifySigned, checkTransition } from './public/envelope.js';
 import { REPORT_REASONS as MODERATION_REASONS } from './public/moderation.js';
 import { vapidPublicKey, validEndpoint, sendPush } from './push.js';
 import { db, DEMO } from './db.js';
@@ -19,7 +19,10 @@ const PORT = Number(process.env.PORT || 3000);
 // This site's origin, for links that leave it (ntfy notifications). Defaults to whatever host the browser used (fine
 // for localhost); set ORIGIN (e.g. https://bored.example) in production.
 const originOf = (req) => process.env.ORIGIN || `${req.headers['x-forwarded-proto'] || 'http'}://${req.headers.host}`;
-const MAX_SEALED = 200 * 1024; // max size of one encrypted blob (vault, key) in characters
+// Max size of one encrypted blob (vault, key) in characters. Suite 2 keys are about 2-3 KB each (public/suites.js), and
+// the vault keeps each contact's, so a vault with a few hundred contacts runs to megabytes.
+const MAX_SEALED = 3 * 1024 * 1024;
+const MAX_BODY = 4 * 1024 * 1024; // max size of a request body
 
 // Who signs people in:
 // - AUTH_MODE=6j0 (the only real mode): the 6j0.org ID server at ID_ORIGIN does. The browser comes back with a
@@ -55,7 +58,7 @@ async function readJson(req) {
   let size = 0; const chunks = [];
   for await (const c of req) {
     size += c.length;
-    if (size > 512 * 1024) throw new HttpError(413, 'Body too large');
+    if (size > MAX_BODY) throw new HttpError(413, 'Body too large');
     chunks.push(c);
   }
   if (!chunks.length) return {};
@@ -93,9 +96,10 @@ function sealed(v, field, max = MAX_SEALED) {
   if (!READ.has(suite) || !/^[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/.test(rest)) throw new HttpError(400, `Bad ${field}`);
   return v;
 }
-// An account's own new public key (chat or signing): a valid key from the suite new keys are made with. As JSON.
-async function publicKeyField(v, field = 'chat key') {
-  const key = suiteOfKey(v) === WRITE ? await checkKey(v) : null;
+// An account's own new public key (chat or signing): a valid key from the suite new keys are made with (or one of
+// `suites`). As JSON.
+async function publicKeyField(v, field = 'chat key', suites = [WRITE]) {
+  const key = suites.includes(suiteOfKey(v)) ? await checkKey(v) : null;
   if (!key) throw new HttpError(400, `Bad ${field}`);
   return JSON.stringify(key);
 }
@@ -422,7 +426,8 @@ route('POST', '/api/id/register', async ({ body, res }) => {
 // fill the account with demo posts, requests, plans, and chats (see demo.js).
 const MAX_DEMO_VISITORS = 5000;
 route('POST', '/api/demo/register', async ({ body, res }) => {
-  const fields = { pub: await publicKeyField(body.chatPubkey), priv: sealed(body.chatPrivkey, 'chat key'), vault: sealed(body.vault, 'vault') };
+  // Any suite this server reads, so tests can make accounts as they were before a migration; the demo is throwaway.
+  const fields = { pub: await publicKeyField(body.chatPubkey, 'chat key', [...READ]), priv: sealed(body.chatPrivkey, 'chat key'), vault: sealed(body.vault, 'vault') };
   if (q('SELECT COUNT(*) n FROM users').get().n > MAX_DEMO_VISITORS) throw new HttpError(503, 'The demo is full right now. Please try again later.');
   const userId = Number(q('INSERT INTO users (guid, chat_pubkey, chat_privkey, vault) VALUES (?, ?, ?, ?)')
     .run(randomUUID(), fields.pub, fields.priv, fields.vault).lastInsertRowid);
@@ -553,19 +558,67 @@ route('GET', '/api/me', async ({ user, res }) => {
 // See "mail" in public/secure.js. The server stores mail by inbox ID and never learns who sent it. It does see which
 // account sends each message as it arrives, for rate limits, which are kept in memory only.
 
-// My keys, for this browser's ensureKeys(): the public ones, the encrypted signing key, and my main inbox ID.
+// The move to a new suite (docs/crypto-migration.md): which suite everyone moves to, and the deadline, after which
+// what's left in older suites is deleted. Set the first time this server runs with a newer WRITE suite.
+const MIGRATION_DAYS = 30;
+const migration = (() => {
+  const row = q(`SELECT value FROM app_settings WHERE key = 'crypto_migration'`).get();
+  const cur = row && JSON.parse(row.value);
+  if (WRITE === 1 || cur?.to >= WRITE) return cur || null;
+  const next = { to: WRITE, deadline: new Date(Date.now() + MIGRATION_DAYS * 86400_000).toISOString() };
+  q(`INSERT INTO app_settings (key, value) VALUES ('crypto_migration', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`)
+    .run(JSON.stringify(next));
+  // One notification, to everyone who gets them, the first time: open Bored before the deadline.
+  const by = new Date(next.deadline).toLocaleDateString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' });
+  for (const { id } of q(`SELECT DISTINCT user_id id FROM push_subscriptions UNION SELECT user_id FROM ntfy_topics`).all())
+    notify(id, { body: `Bored is updating its encryption. Open it by ${by} to keep your connections and open plans.`, tag: 'crypto-migration' });
+  return next;
+})();
+const keySuite = (json) => { try { return suiteOfKey(JSON.parse(json)); } catch { return null; } };
+const parsed = (json) => (json ? JSON.parse(json) : null);
+
+// My keys, for this browser's ensureKeys(): the public ones, the encrypted private ones, and my main inbox ID. During a
+// migration, also the keys I moved from (old), the migration, and whether I've finished mine (migratedAt).
 route('GET', '/api/me/keys', async ({ user, res }) => {
   send(res, 200, {
-    chatPubkey: user.chat_pubkey && JSON.parse(user.chat_pubkey),
-    signPubkey: user.sign_pubkey && JSON.parse(user.sign_pubkey),
-    signPrivkey: user.sign_privkey, inboxId: user.inbox_id,
+    chatPubkey: parsed(user.chat_pubkey), signPubkey: parsed(user.sign_pubkey),
+    chatPrivkey: user.chat_privkey, signPrivkey: user.sign_privkey, inboxId: user.inbox_id,
+    old: user.old_chat_pubkey ? {
+      chatPubkey: parsed(user.old_chat_pubkey), chatPrivkey: user.old_chat_privkey,
+      signPubkey: parsed(user.old_sign_pubkey), signPrivkey: user.old_sign_privkey,
+    } : null,
+    migration, migratedAt: user.migrated_at,
   });
 });
 
+// Move my keys to the suite new keys are made with, once: { move: { chatPubkey, chatPrivkey, signPubkey, signPrivkey,
+// transition } }. The transition statement must name my current keys as old and these as new, signed by both signing
+// keys. My current keys become my old ones. 409 if they're already in that suite (another device was first).
+async function moveKeys(user, m) {
+  if (keySuite(user.chat_pubkey) === WRITE) throw new HttpError(409, 'This account has already moved to new keys');
+  const fields = {
+    chatPub: await publicKeyField(m.chatPubkey), chatPriv: sealed(m.chatPrivkey, 'chat key'),
+    signPub: await publicKeyField(m.signPubkey, 'signing key'), signPriv: sealed(m.signPrivkey, 'signing key'),
+  };
+  const t = m.transition;
+  const from = { chat: parsed(user.chat_pubkey), sign: parsed(user.sign_pubkey) };
+  if (!t || !(await checkTransition(user.guid, t, from, { requireOld: Boolean(from.sign) })) ||
+      !sameKey(t.new.chat, m.chatPubkey) || !sameKey(t.new.sign, m.signPubkey))
+    throw new HttpError(400, "That key move isn't signed with this account's old and new keys");
+  const moved = q(`UPDATE users SET old_chat_pubkey = chat_pubkey, old_chat_privkey = chat_privkey,
+      old_sign_pubkey = sign_pubkey, old_sign_privkey = sign_privkey,
+      chat_pubkey = ?, chat_privkey = ?, sign_pubkey = ?, sign_privkey = ?, key_transition = ?
+    WHERE id = ? AND chat_pubkey IS ?`)
+    .run(fields.chatPub, fields.chatPriv, fields.signPub, fields.signPriv, JSON.stringify(t), user.id, user.chat_pubkey);
+  if (!moved.changes) throw new HttpError(409, 'This account has already moved to new keys');
+}
+
 // Set my signing key and main inbox, once each: 409 if they're already set (another device was first).
 route('PUT', '/api/me/keys', async ({ user, body, res }) => {
+  if (body.move !== undefined) await moveKeys(user, body.move || {});
   if (body.signPubkey !== undefined) {
-    const pub = await publicKeyField(body.signPubkey, 'signing key'), priv = sealed(body.signPrivkey, 'signing key');
+    // The first signing key is in the chat key's suite: an account from before a migration gets one to move with.
+    const pub = await publicKeyField(body.signPubkey, 'signing key', [keySuite(user.chat_pubkey)]), priv = sealed(body.signPrivkey, 'signing key');
     if (!q('UPDATE users SET sign_pubkey = ?, sign_privkey = ? WHERE id = ? AND sign_pubkey IS NULL').run(pub, priv, user.id).changes)
       throw new HttpError(409, 'This account already has a signing key');
   }
@@ -577,16 +630,25 @@ route('PUT', '/api/me/keys', async ({ user, body, res }) => {
   send(res, 200, { ok: true });
 });
 
-// Public keys and main inboxes for GUIDs I know (my contacts). GUIDs can't be guessed. { guids } → { guid: keys }
+// My browser finished what it can do alone to move to the new suite (docs/crypto-migration.md, 6.5).
+route('POST', '/api/me/migrated', async ({ user, res }) => {
+  if (keySuite(user.chat_pubkey) !== WRITE) throw new HttpError(400, "This account hasn't moved to new keys yet");
+  q(`UPDATE users SET migrated_at = COALESCE(migrated_at, datetime('now')) WHERE id = ?`).run(user.id);
+  send(res, 200, { ok: true });
+});
+
+// Public keys and main inboxes for GUIDs I know (my contacts). GUIDs can't be guessed. { guids } → { guid: keys }.
+// During a migration, an account that moved also has its transition statement, so contacts can check the move.
 const MAX_KEY_LOOKUPS = 200;
 route('POST', '/api/keys', async ({ body, res }) => {
   const guids = Array.isArray(body.guids) ? [...new Set(body.guids.map(String))] : [];
   if (guids.length > MAX_KEY_LOOKUPS) throw new HttpError(400, `Up to ${MAX_KEY_LOOKUPS} at a time, please`);
   const out = {};
   for (const guid of guids) {
-    const u = q('SELECT chat_pubkey, sign_pubkey, inbox_id FROM users WHERE guid = ?').get(guid);
+    const u = q('SELECT chat_pubkey, sign_pubkey, inbox_id, key_transition FROM users WHERE guid = ?').get(guid);
     if (u?.chat_pubkey && u.sign_pubkey && u.inbox_id)
-      out[guid] = { chat: JSON.parse(u.chat_pubkey), sign: JSON.parse(u.sign_pubkey), inbox: u.inbox_id };
+      out[guid] = { chat: JSON.parse(u.chat_pubkey), sign: JSON.parse(u.sign_pubkey), inbox: u.inbox_id,
+        ...(u.key_transition ? { transition: JSON.parse(u.key_transition) } : {}) };
   }
   send(res, 200, out);
 });
@@ -612,6 +674,11 @@ route('POST', '/api/mail', async ({ user, body, res }) => {
     return { inbox: inboxField(m.inbox), body: b, suite };
   });
   if (!items.length || items.length > MAX_BATCH) throw new HttpError(400, `Send 1 to ${MAX_BATCH} messages at a time`);
+  // Mail sealed to an account's old keys after it moved can't be opened by it for long: tell the sender to look again.
+  for (const m of items) {
+    const owner = q('SELECT chat_pubkey FROM users WHERE inbox_id = ?').get(m.inbox);
+    if (owner && m.suite < keySuite(owner.chat_pubkey)) throw new HttpError(409, "Their keys changed. Reload Bored and try again.");
+  }
   for (const m of items) { countMail(String(user.id), MAIL_PER_HOUR); countMail(`${user.id}:${m.inbox}`, MAIL_PER_INBOX_HOUR); }
   const ids = tx(() => items.map(m => Number(q('INSERT INTO mail (inbox, body, suite) VALUES (?, ?, ?)').run(m.inbox, m.body, m.suite).lastInsertRowid)));
   // Demo mode: the demo people answer before this returns, so the sender sees their replies on its next read.
@@ -639,6 +706,16 @@ route('POST', '/api/mail/read', async ({ body, res }) => {
   });
   send(res, 200, { mail, more });
 }, { auth: false });
+
+// Erase what's left in older suites from inboxes I can read: { tokens: [read token] } → { erased }. For moving to a new
+// suite (docs/crypto-migration.md): only mail from suites older than the one new mail is made with is erased.
+route('POST', '/api/mail/erase-old', async ({ user, body, res }) => {
+  const tokens = Array.isArray(body.tokens) ? body.tokens : [];
+  if (!tokens.length || tokens.length > MAX_ERASE_INBOXES) throw new HttpError(400, `Erase 1 to ${MAX_ERASE_INBOXES} inboxes at a time`);
+  const del = q('DELETE FROM mail WHERE inbox = ? AND suite < ?');
+  const erased = tx(() => tokens.reduce((n, t) => n + Number(del.run(inboxIdOf(inboxField(t, 'inbox token')), WRITE).changes), 0));
+  send(res, 200, { erased });
+});
 
 // ---------- public posts ----------
 // A public post is a record signed by its host (public/secure.js signRecord): { body, sig, signer }, where body is
@@ -1036,6 +1113,20 @@ const VENDOR = {
   '/vendor/libphonenumber-min.js': 'node_modules/libphonenumber-js/bundle/libphonenumber-min.js', // phone numbers, MIT
   '/vendor/profanity-en.json': 'node_modules/@dsojevic/profanity-list/en.json', // the built-in word list, MIT
 };
+// Whole npm packages of ES modules the browser imports by name (the import map in index.html points each name here):
+// any .js file in the package's top folder or one folder down, as the packages import each other's files.
+const VENDOR_PACKAGES = {
+  '/vendor/@noble/post-quantum/': 'node_modules/@noble/post-quantum/', // ML-KEM and ML-DSA (public/suites.js), MIT
+  '/vendor/@noble/curves/': 'node_modules/@noble/curves/',             // its elliptic curves, MIT
+  '/vendor/@noble/hashes/': 'node_modules/@noble/hashes/',             // its hashes, MIT
+};
+const VENDOR_FILE_RE = /^[A-Za-z0-9_-]+(\/[A-Za-z0-9_-]+)?\.js$/;
+const vendorPackageFile = (pathname) => {
+  const prefix = Object.keys(VENDOR_PACKAGES).find(p => pathname.startsWith(p)), rest = prefix && pathname.slice(prefix.length);
+  if (!rest || !VENDOR_FILE_RE.test(rest)) return null;
+  const file = VENDOR_PACKAGES[prefix] + rest;
+  return existsSync(new URL('./' + file, import.meta.url)) ? file : null;
+};
 const MIME = { html: 'text/html; charset=utf-8', json: 'application/json; charset=utf-8', js: 'text/javascript; charset=utf-8', mjs: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8',
   woff2: 'font/woff2', webmanifest: 'application/manifest+json', svg: 'image/svg+xml', webp: 'image/webp' };
 
@@ -1102,8 +1193,9 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(302, { Location: '/' + url.search, 'Cache-Control': 'no-store' });
       return res.end();
     }
-    if (req.method === 'GET' && (STATIC[url.pathname] || VENDOR[url.pathname])) {
-      const file = STATIC[url.pathname] ? './public/' + STATIC[url.pathname] : './' + VENDOR[url.pathname];
+    const pkgFile = req.method === 'GET' && url.pathname.startsWith('/vendor/@') ? vendorPackageFile(url.pathname) : null;
+    if (req.method === 'GET' && (STATIC[url.pathname] || VENDOR[url.pathname] || pkgFile)) {
+      const file = STATIC[url.pathname] ? './public/' + STATIC[url.pathname] : './' + (VENDOR[url.pathname] || pkgFile);
       const entry = await staticFile(file), encoding = pickEncoding(req, entry);
       const headers = {
         'Content-Type': MIME[file.split('.').pop()], 'Cache-Control': 'no-cache', 'Vary': 'Cookie, Accept-Encoding',

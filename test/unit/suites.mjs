@@ -21,9 +21,11 @@ assert.equal(label(2, 'iv.ct'), '2.iv.ct');
 for (const s of [1, 2, 37]) assert.deepEqual(unlabel(label(s, 'x.y')), { suite: s, rest: 'x.y' });
 
 // ---------- public keys ----------
-const chatA = await suites.newChatKey(), signA = await suites.newSignKey();
-const chatB = await suites.newChatKey(), signB = await suites.newSignKey();
-assert.equal(WRITE, 1);
+// Suite 1 keys, as accounts had before the move to suite 2.
+const chatA = await suites.newChatKey(1), signA = await suites.newSignKey(1);
+const chatB = await suites.newChatKey(1), signB = await suites.newSignKey(1);
+assert.equal(WRITE, 2);
+assert.equal(suiteOfKey((await suites.newChatKey()).pub), 2, 'new keys are suite 2');
 assert.deepEqual(Object.keys(chatA.pub).sort(), ['crv', 'kty', 'x', 'y'], 'suite 1 public keys are JWKs');
 assert.equal(suiteOfKey(chatA.pub), 1);
 assert.equal(suiteOfKey({ x: 'a', y: 'b' }), 1, 'a bare { x, y } is suite 1, as vaults saved them');
@@ -37,13 +39,15 @@ assert.ok(sameKey(chatA.pub, { x: chatA.pub.x, y: chatA.pub.y, extra: 1 }));
 assert.ok(!sameKey(chatA.pub, chatB.pub));
 assert.ok(!sameKey(null, null), 'nothing is the same as nothing');
 assert.deepEqual(cleanKey({ ...chatA.pub, d: 'secret', ext: true }), chatA.pub, 'cleanKey keeps only the public parts');
-assert.equal(cleanKey({ s: 2, pk: 'abc' }), null, "suite 2 isn't read yet");
+assert.equal(cleanKey({ s: 9, pk: 'abc' }), null, 'a suite READ does not have');
+assert.equal(cleanKey({ s: 2, pk: 'abc' }), null, 'a suite 2 key of the wrong length');
 
 // checkKey: what the server takes as an account's public key.
 assert.deepEqual(await checkKey(signA.pub), signA.pub);
 assert.equal(await checkKey({ ...chatA.pub, d: chatA.pub.x }), null, 'never a private key');
 assert.equal(await checkKey({ ...chatA.pub, y: chatA.pub.x }), null, 'not a point on the curve');
-assert.equal(await checkKey({ s: 2, pk: 'abc' }), null, 'a suite READ does not have');
+assert.equal(await checkKey({ s: 9, pk: 'abc' }), null, 'a suite READ does not have');
+assert.equal(await checkKey({ s: 2, pk: 'abc' }), null, 'a suite 2 key of the wrong length');
 assert.equal(await checkKey('nope'), null);
 
 // ---------- private keys and data from before suites ----------
@@ -67,7 +71,7 @@ assert.ok(await env.verify(signA.pub, 'post', 'hello', await env.sign(oldPair.pr
 assert.ok(await env.verify(loaded.pub, 'post', 'hello', await env.sign(oldPair.privateKey, 'post', 'hello')), 'a bare CryptoKey still signs');
 assert.equal(await env.verify(signA.pub, 'share', 'hello', sig), false, 'wrong kind');
 assert.equal(await env.verify(signA.pub, 'post', 'hello!', sig), false, 'changed text');
-assert.equal(await env.verify({ s: 2, pk: 'abc' }, 'post', 'hello', sig), false, 'unknown suite');
+assert.equal(await env.verify({ s: 9, pk: 'abc' }, 'post', 'hello', sig), false, 'unknown suite');
 assert.equal(await env.verify(signA.pub, 'post', 'hello', 42), false, 'not a signature');
 // Suite 1 signatures are what they always were: ECDSA P-256 SHA-256 over "bored-v1 <kind>\n<text>".
 const raw = await subtle.importKey('jwk', signA.pub, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
@@ -93,7 +97,8 @@ assert.deepEqual((await env.openSealed(toBare.body, inbox, { chat: barePub, chat
 assert.equal(await env.openSealed(`2.${sealed.body}`, inbox, me), null, 'relabeled to suite 2');
 assert.deepEqual((await env.openSealed(`1.${sealed.body}`, inbox, me)).msg, { type: 'join', pid: 'p' });
 assert.equal(await env.openSealed(sealed.body, 'other inbox', me), null, 'another inbox');
-await assert.rejects(env.sealTo({ s: 2, pk: 'abc' }, inbox, {}), /can't write/, 'sealing to an unknown suite');
+await assert.rejects(env.sealTo({ s: 9, pk: 'abc' }, inbox, {}), /can't write/, 'sealing to an unknown suite');
+await assert.rejects(env.sealTo({ s: 2, pk: 'abc' }, inbox, {}), /can't write/, 'sealing to a broken suite 2 key');
 
 // ---------- symmetric encryption ----------
 const k = await subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
@@ -103,5 +108,52 @@ assert.equal(await env.openText(k, blob), 'vault');
 assert.equal(await env.openText(k, `1.${blob}`), 'vault');
 await assert.rejects(env.openText(k, `9.${blob}`), /can no longer read/, 'a suite READ does not have');
 
-assert.deepEqual([...READ], [1]);
-console.log('Suites: labels, keys, old data, signatures, envelopes, and refusing unknown suites ok');
+// ---------- suite 2 ----------
+const chat2 = await suites.newChatKey(2), sign2 = await suites.newSignKey(2);
+const chat2b = await suites.newChatKey(2), sign2b = await suites.newSignKey(2);
+assert.equal(suiteOfKey(chat2.pub), 2);
+assert.deepEqual(Object.keys(chat2.pub).sort(), ['pk', 's']);
+assert.equal(Buffer.from(chat2.pub.pk, 'base64url').length, 1665, 'MLKEM1024-P384 public key');
+assert.equal(Buffer.from(sign2.pub.pk, 'base64url').length, 2049, 'MLDSA65-ECDSA-P384 public key');
+assert.deepEqual(await checkKey(chat2.pub), chat2.pub);
+assert.deepEqual(await checkKey(sign2.pub), sign2.pub);
+assert.equal(keyId(chat2.pub), `2.${chat2.pub.pk}`);
+assert.ok(!sameKey(chat2.pub, chat2b.pub) && sameKey(chat2.pub, { ...chat2.pub }));
+// Sealed private keys load back to the same public keys; the ECDSA half stays non-extractable.
+const chat2again = await suites.loadChatKey(chat2.secret), sign2again = await suites.loadSignKey(sign2.secret);
+assert.ok(sameKey(chat2again.pub, chat2.pub) && sameKey(sign2again.pub, sign2.pub));
+assert.equal(sign2again.key.key.ecdsa.extractable, false);
+assert.equal(JSON.parse(chat2.secret).s, 2);
+// Signatures: suite 2 signs "bored-v2 <kind>\n<text>", and a suite 1 key can't stand in for it.
+const sig2 = await env.sign(sign2.key, 'post', 'hello');
+assert.ok(await env.verify(sign2.pub, 'post', 'hello', sig2));
+assert.ok(await env.verify(sign2again.pub, 'post', 'hello', await env.sign(sign2again.key, 'post', 'hello')));
+assert.equal(await env.verify(sign2.pub, 'share', 'hello', sig2), false, 'wrong kind');
+assert.equal(await env.verify(sign2b.pub, 'post', 'hello', sig2), false, 'other key');
+assert.equal(await env.verify(signA.pub, 'post', 'hello', sig2), false, 'a suite 1 key');
+assert.equal(await env.verify(sign2.pub, 'post', 'hello', sig), false, 'a suite 1 signature');
+// Signed records, and openRecord's expected signer across suites.
+const rec2 = await env.signRecord({ sign: sign2.pub, signKey: sign2.key }, 'post', { pid: 'p2' });
+assert.deepEqual(await env.openRecord('post', rec2, sign2.pub), { pid: 'p2' });
+assert.equal(await env.openRecord('post', rec2, signA.pub), null);
+// Envelopes: sealed to a suite 2 chat key, labeled "2.", and the sender can be from either suite.
+const me2 = { guid: 'g-2', chat: chat2.pub, sign: sign2.pub, inbox, chatKey: chat2.key, signKey: sign2.key };
+const from1 = await env.sealTo(me2.chat, inbox, { type: 'share' }, you);
+const from2 = await env.sealTo(me2.chat, inbox, { type: 'share' }, { ...me2, guid: 'g-2b', chat: chat2b.pub, sign: sign2b.pub, signKey: sign2b.key });
+for (const x of [from1, from2]) {
+  assert.equal(unlabel(x.body).suite, 2, 'suite 2 mail is labeled');
+  const o = await env.openSealed(x.body, inbox, me2);
+  assert.deepEqual(o.msg, { type: 'share' });
+  assert.equal(o.channel, x.channel);
+}
+assert.ok(sameKey((await env.openSealed(from1.body, inbox, me2)).sender.sign, signB.pub), 'a suite 1 sender');
+assert.ok(sameKey((await env.openSealed(from2.body, inbox, me2)).sender.sign, sign2b.pub), 'a suite 2 sender');
+// Labels can't be swapped: suite 2 mail relabeled as suite 1 doesn't open, and neither does mail for my other key.
+assert.equal(await env.openSealed(unlabel(from1.body).rest, inbox, me2), null, 'label removed');
+assert.equal(await env.openSealed(from1.body, inbox, me), null, 'suite 2 mail, opened with a suite 1 key');
+assert.equal(await env.openSealed(sealed.body, inbox, me2), null, 'suite 1 mail, opened with a suite 2 key');
+assert.equal(await env.openSealed(from1.body, inbox, { ...me2, chatKey: chat2b.key }), null, 'the wrong suite 2 key');
+assert.equal(Buffer.from(unlabel(from1.body).rest.split('.')[0], 'base64url').length, 1665, 'enc is 1,665 bytes');
+
+assert.deepEqual([...READ], [1, 2]);
+console.log('Suites: labels, keys, old data, signatures, envelopes, suite 2, and refusing unknown suites ok');

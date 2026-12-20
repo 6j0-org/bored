@@ -590,6 +590,9 @@ button.chip { font: inherit; font-size: .82rem; cursor: pointer; }
 .guest-warning .btn { justify-self: center; }
 /* A temporary 6j0 ID, not saved yet: under the "Alpha" note on every screen (app.js idUnsavedBanner). */
 .id-unsaved { margin: 12px 0 0; font-size: .92rem; }
+/* Moving to new encryption: under the "Alpha" note on every screen until dismissed (app.js migrationBanner). */
+.migration-note { display: grid; gap: 8px; margin: 12px 0 0; font-size: .92rem; }
+.migration-note .btn { justify-self: center; }
 .pii-notice { margin: 0; } /* under a post form field: contact info or an address (mountPiiCheck in app.js) */
 .note { color: var(--muted); font-size: .85rem; margin: 0 0 10px; }
 button.link { background: none; border: 0; padding: 0; color: var(--accent); font: inherit; font-size: .9rem; cursor: pointer; text-align: left; }

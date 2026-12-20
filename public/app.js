@@ -1,14 +1,14 @@
 // Bored — vanilla JS front-end.
 import {
   loadKeys, clearKeys, hasKeys, vault, startIdSignIn, finishIdSignIn, hasIdCallback, createDemoAccount,
-  newInviteKey, sealForInvite, openForInvite, sha1Hex, b64u, ensureKeys,
+  newInviteKey, sealForInvite, openForInvite, sha1Hex, b64u, ensureKeys, migrationState,
 } from './secure.js';
 import { locationHtml, mountLocationField, pickLocation, PIN_SVG, parseLatLon } from './location.js';
 import { mountFeedback } from './feedback.js';
 import { parseWhen, parseEnd, shiftEnd, repeatOptions, whenLabel as fmtWhen, localToday, occursBetween, sunsetAt, nextOccurrence, wallNow, occurrenceOver } from './when.js';
 import {
   initMail, resetMail, loadMail, mailView, requestJoin, sendOn, sendGroup, pass, unpass, deletePassed, savePost, setPostStatus, reshare,
-  invitesForMe, answerInvite, sendInvite, declinedInvites, keysFor, myInboxTokens, setGuests, setHostGuests, hostGuestsOf, loadPast,
+  invitesForMe, answerInvite, sendInvite, declinedInvites, keysFor, myInboxTokens, setGuests, setHostGuests, hostGuestsOf, loadPast, groupReach,
 } from './mail.js';
 import { LIVE, MAX_GUEST_NAME } from './posts.js';
 import { sameKey, keyId } from './suites.js';
@@ -372,10 +372,10 @@ function personAvatar(guid, cls = '', { pid = null, icon = null } = {}) {
 function reachOf(guid) {
   const v = mailView();
   const found = [
-    ...(v?.requests || []).flatMap(r => [r.hello.host, ...(r.group?.members || [])]),
-    ...(v?.hosting || []).flatMap(h => [...(h.group?.members || []), ...h.requests.map(r => r.hello.attendee)]),
+    ...(v?.requests || []).map(r => r.hello.host),
+    ...(v?.hosting || []).flatMap(h => h.requests.map(r => r.hello.attendee)),
   ].find(p => p?.guid === guid && p.chat && p.inbox);
-  return found ? { chat: found.chat, inbox: found.inbox } : null;
+  return found ? { chat: found.chat, inbox: found.inbox } : groupReach(guid);
 }
 document.addEventListener('click', (e) => {
   const person = e.target.closest('[data-person]');
@@ -921,6 +921,7 @@ function shell(content) {
         <button type="button" class="link" id="feedbackLink" ${state.tab === 'feedback' ? 'aria-current="page"' : ''}>Share what you think</button></p>
       <p class="alpha-note activity-note" id="activityNote" ${activeThisWeek === null ? 'hidden' : ''}><a href="/activity">${activeLine(activeThisWeek)}</a></p>
       ${idUnsavedBanner()}
+      ${migrationBanner()}
       <h1 class="page-title">${esc(title)}</h1>
     </header>
     <main id="view"></main>
@@ -934,6 +935,7 @@ function shell(content) {
   app.querySelectorAll('nav.tabs button').forEach(b => b.onclick = () => go(b.dataset.tab));
   document.getElementById('feedbackLink').onclick = openFeedback;
   document.getElementById('idSave')?.addEventListener('click', () => store(ID_SAVE_CLICKED, Date.now()));
+  document.getElementById('migrationSeen')?.addEventListener('click', () => { store(MIGRATION_SEEN, migrationState()?.to || 1); render(); });
   content(document.getElementById('view'));
   drawTour();
 }
@@ -957,6 +959,23 @@ function idUnsavedBanner() {
     <span><b>You haven't saved your 6j0 ID.</b> If you clear this browser's data or lose this device, you lose
       everything here, for good.</span>
     <a class="btn small ghost" id="idSave" href="${esc(state.config.idOrigin)}/#save">Save my ID</a></div>`;
+}
+
+// ---------- moving to new encryption ----------
+// While Bored moves everyone to a new suite (docs/crypto-migration.md), every screen says so: this browser is moving
+// (secure.js and mail.js do it after sign-in), then, until it's dismissed, what happens by the deadline.
+const MIGRATION_SEEN = 'bored-migration-seen';
+function migrationBanner() {
+  const m = hasKeys() ? migrationState() : null;
+  // Only for accounts that had keys to move from: new ones start in the new suite.
+  if (!m?.old || stored(MIGRATION_SEEN) >= m.to || Date.parse(m.deadline) < Date.now()) return '';
+  const by = new Date(m.deadline).toLocaleDateString(undefined, { month: 'long', day: 'numeric' });
+  if (!m.migratedAt) return `<div class="notice migration-note" role="status"><span><b>Updating your encryption.</b> This takes a
+    moment, and only happens once.</span></div>`;
+  return `<div class="notice migration-note" role="note">
+    <span><b>Bored now uses post-quantum encryption.</b> Your connections and open plans move over as each person opens
+      Bored by ${esc(by)}. After that, anything older is deleted, chats included.</span>
+    <button type="button" class="btn small ghost" id="migrationSeen">Got it</button></div>`;
 }
 
 // Re-run sign-in if it's time to check again (see above). True when it's sending the browser away. At most once every
@@ -3451,6 +3470,8 @@ function openContactSheet(guid, onSaved) {
     <form class="stack panel" id="contactForm">
       <h2>Contact</h2>
       <p class="note">Only you see the nickname and tags you give them. They pick their own name for you.</p>
+      ${c.keysChanged ? `<p class="notice warn" role="note">Their keys changed in a way Bored couldn't check, so nothing
+        you send reaches them. Delete this contact, then invite them again to reconnect.</p>` : ''}
       <label>Nickname
         <input name="nickname" maxlength="60" placeholder="e.g. Robert from work" value="${esc(c.nickname)}"></label>
       <div class="tag-editor" data-tags="${esc(JSON.stringify(c.tags || []))}">

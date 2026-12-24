@@ -21,6 +21,6 @@
     "@dsojevic/profanity-list": "1.0.0",
     "@noble/post-quantum": "0.8.0",
     "jdenticon": "3.3.0",
-    "libphonenumber-js": "1.13.18"
+    "libphonenumber-js": "1.13.19"
   }
 }
